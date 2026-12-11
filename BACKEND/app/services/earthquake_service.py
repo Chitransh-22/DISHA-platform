@@ -26,6 +26,7 @@ load_dotenv()
 from pymongo.collection import Collection
 from pymongo.errors import PyMongoError, DuplicateKeyError
 
+from app.core.config import settings
 from app.database.mongodb import db
 from app.sources.riseq import scrape_riseq_earthquakes
 
@@ -297,13 +298,14 @@ def sync_earthquakes_pipeline(
             "last_run_metrics": summary,
         }
 
-        # Auto-refresh map UI if available
-        try:
-            from tests.generate_temp_map_ui import generate_map
-            generate_map(open_browser=False)
-            logger.info("[DISHA MAP] Synchronized latest earthquake events to map UI.")
-        except Exception:
-            pass
+        # Auto-refresh dev map UI only when explicitly enabled
+        if settings.ENABLE_DEV_MAP_HTML:
+            try:
+                from tests.generate_temp_map_ui import generate_map
+                generate_map(open_browser=False)
+                logger.info("[DISHA MAP] Synchronized latest earthquake events to map UI.")
+            except Exception:
+                pass
 
         return summary
 

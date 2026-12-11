@@ -22,6 +22,7 @@ import logging
 import email.utils
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Any, Optional, Tuple
+from bson import ObjectId
 
 from app.database.mongodb import db
 from app.services.geocoding import detect_locations, geocode_location
@@ -453,6 +454,381 @@ def parse_time_range_cutoff(range_str: Optional[str]) -> Tuple[Optional[Tuple[in
 
 
 
+_EQ_PROJECTION = {
+    "_id": 1,
+    "event_id": 1,
+    "latitude": 1,
+    "longitude": 1,
+    "magnitude": 1,
+    "location": 1,
+    "region": 1,
+    "depth_km": 1,
+    "origin_time": 1,
+    "origin_timestamp": 1,
+    "status": 1,
+    "relevance": 1,
+    "relevance_details": 1,
+    "source_url": 1,
+    "felt_report_url": 1,
+    "created_at": 1,
+}
+
+_SACHET_PROJECTION = {
+    "_id": 1,
+    "event_id": 1,
+    "alert_id": 1,
+    "article_id": 1,
+    "latitude": 1,
+    "longitude": 1,
+    "location": 1,
+    "state": 1,
+    "district": 1,
+    "disaster_type": 1,
+    "event": 1,
+    "severity": 1,
+    "status": 1,
+    "headline": 1,
+    "title": 1,
+    "description": 1,
+    "instruction": 1,
+    "area_description": 1,
+    "sender_name": 1,
+    "sender": 1,
+    "source_authority": 1,
+    "link": 1,
+    "source_url": 1,
+    "polygon": 1,
+    "circle": 1,
+    "sent_at": 1,
+    "published_at": 1,
+    "effective_at": 1,
+    "event_time": 1,
+    "event_timestamp": 1,
+    "created_at": 1,
+    "urgency": 1,
+    "certainty": 1,
+}
+
+_NEWS_PROJECTION = {
+    "_id": 1,
+    "event_id": 1,
+    "article_id": 1,
+    "latitude": 1,
+    "longitude": 1,
+    "location": 1,
+    "disaster_type": 1,
+    "severity": 1,
+    "status": 1,
+    "title": 1,
+    "description": 1,
+    "url": 1,
+    "image": 1,
+    "confidence": 1,
+    "incident_date": 1,
+    "processed_at": 1,
+    "published_at": 1,
+    "first_seen_at": 1,
+    "event_time": 1,
+}
+
+_INCIDENT_PROJECTION = {
+    "_id": 1,
+    "report_id": 1,
+    "article_id": 1,
+    "user_name": 1,
+    "event_type": 1,
+    "severity": 1,
+    "status": 1,
+    "description": 1,
+    "location": 1,
+    "images": {"$slice": 1},
+    "created_at": 1,
+    "updated_at": 1,
+    "event_time": 1,
+    "timestamp": 1,
+    "unified_timestamp": 1,
+}
+
+
+def _normalize_earthquake_doc(
+    eq: Dict[str, Any],
+    iso_dt: str,
+    epoch_ts: float,
+    d_str: str,
+    t_str: str,
+) -> Dict[str, Any]:
+    """Normalizes an earthquakes MongoDB document into the unified event schema."""
+    raw_lat = eq.get("latitude")
+    raw_lon = eq.get("longitude")
+    lat = None
+    lon = None
+    has_coords = False
+    loc_status = "missing"
+
+    if raw_lat is not None and raw_lon is not None:
+        try:
+            flat = float(raw_lat)
+            flon = float(raw_lon)
+            if -90 <= flat <= 90 and -180 <= flon <= 180:
+                lat = round(flat, 4)
+                lon = round(flon, 4)
+                has_coords = True
+                loc_status = "exact"
+        except (ValueError, TypeError):
+            pass
+
+    mag = eq.get("magnitude") or 3.5
+    cat_display, cat_slug = map_category("earthquake")
+    sev = map_severity(None, magnitude=mag)
+    stat = map_status(eq.get("status"))
+
+    location_name = eq.get("location") or eq.get("region") or "Seismic Epicenter"
+    region_name = eq.get("region") or ""
+
+    doc_id = str(eq.get("_id")) if eq.get("_id") else f"eq_{epoch_ts}_{lat}_{lon}"
+    event_key = eq.get("event_id") or doc_id
+
+    rel_details = eq.get("relevance_details") or {}
+    return {
+        "id": event_key,
+        "db_id": doc_id,
+        "title": f"M{mag:.1f} Earthquake — {region_name or location_name}",
+        "description": f"Magnitude {mag:.1f} seismic event recorded at depth {eq.get('depth_km', 10)} km. Agency: National Center for Seismology (Govt. of India). Location: {location_name}.",
+        "category": cat_display,
+        "raw_category": cat_slug,
+        "latitude": lat,
+        "longitude": lon,
+        "has_coordinates": has_coords,
+        "location_status": loc_status,
+        "date": d_str,
+        "time": t_str,
+        "datetime": iso_dt,
+        "timestamp": epoch_ts,
+        "location": location_name,
+        "state": rel_details.get("detected_states", [region_name])[0] if rel_details.get("detected_states") else region_name,
+        "district": rel_details.get("detected_cities", [""])[0] if rel_details.get("detected_cities") else "",
+        "city": "",
+        "severity": sev,
+        "status": stat,
+        "source": "NCS_RISEQ",
+        "source_group": "ncs",
+        "source_label": "National Center for Seismology",
+        "source_url": eq.get("source_url") or eq.get("felt_report_url") or "https://riseq.seismo.gov.in/riseq/earthquake",
+        "image": None,
+        "helpline": "1070 / 112",
+        "response_units": ["National Center for Seismology (NCS)", "National Disaster Response Force (NDRF)"],
+        "metadata": {
+            "magnitude": mag,
+            "depth_km": eq.get("depth_km", 10),
+            "relevance": eq.get("relevance", "INDIA"),
+        },
+    }
+
+
+def _normalize_sachet_doc(
+    sa: Dict[str, Any],
+    iso_dt: str,
+    epoch_ts: float,
+    d_str: str,
+    t_str: str,
+) -> Dict[str, Any]:
+    """Normalizes a sachet_alerts MongoDB document into the unified event schema."""
+    lat, lon, coord_precision = extract_sachet_coordinates(sa)
+    has_coords = lat is not None and lon is not None
+    loc = sa.get("location") or {}
+
+    raw_type = sa.get("disaster_type") or sa.get("event") or "Alert"
+    cat_display, cat_slug = map_category(raw_type)
+    sev = map_severity(sa.get("severity"))
+    stat = map_status(sa.get("status"))
+
+    title = sa.get("headline") or sa.get("title") or f"{cat_display} Warning"
+    desc = sa.get("description") or sa.get("instruction") or "Official disaster advisory issued by State/National Disaster Management Authority."
+    area_desc = sa.get("area_description") or (loc.get("district") if isinstance(loc, dict) else "") or (loc.get("state") if isinstance(loc, dict) else "") or "India"
+
+    doc_id = str(sa.get("_id")) if sa.get("_id") else f"sachet_{epoch_ts}_{lat}_{lon}"
+    event_key = sa.get("event_id") or sa.get("alert_id") or doc_id
+
+    return {
+        "id": event_key,
+        "event_id": event_key,
+        "article_id": sa.get("article_id") or event_key,
+        "db_id": doc_id,
+        "title": title[:140],
+        "description": desc,
+        "category": cat_display,
+        "raw_category": cat_slug,
+        "latitude": round(lat, 4) if has_coords else None,
+        "longitude": round(lon, 4) if has_coords else None,
+        "has_coordinates": has_coords,
+        "location_status": coord_precision if has_coords else "unresolved",
+        "date": d_str,
+        "time": t_str,
+        "datetime": iso_dt,
+        "timestamp": epoch_ts,
+        "location": area_desc,
+        "state": loc.get("state") if isinstance(loc, dict) else (sa.get("state") or ""),
+        "district": loc.get("district") if isinstance(loc, dict) else (sa.get("district") or ""),
+        "city": loc.get("city") if isinstance(loc, dict) else "",
+        "severity": sev,
+        "status": stat,
+        "source": "NDMA_SACHET",
+        "source_group": "sachet",
+        "source_label": sa.get("sender_name") or sa.get("source_authority") or "NDMA SACHET Alert",
+        "source_url": sa.get("link") or sa.get("source_url") or "https://sachet.ndma.gov.in",
+        "image": None,
+        "helpline": "1070 / 112",
+        "response_units": ["State Disaster Management Authority (SDMA)", "State Disaster Response Force (SDRF)"],
+        "metadata": {
+            "urgency": sa.get("urgency"),
+            "certainty": sa.get("certainty"),
+            "polygon": sa.get("polygon"),
+            "coord_precision": coord_precision,
+        },
+    }
+
+
+def _normalize_news_doc(
+    ev: Dict[str, Any],
+    iso_dt: str,
+    epoch_ts: float,
+    d_str: str,
+    t_str: str,
+) -> Dict[str, Any]:
+    """Normalizes a disaster_events MongoDB document into the unified event schema."""
+    lat, lon, coord_precision = extract_news_coordinates(ev)
+    has_coords = lat is not None and lon is not None
+    loc = ev.get("location") or {}
+
+    raw_type = ev.get("disaster_type") or "disaster"
+    cat_display, cat_slug = map_category(raw_type)
+    sev = map_severity(ev.get("severity"))
+    stat = map_status(ev.get("status"))
+
+    title = ev.get("title") or f"{cat_display} Incident"
+    desc = ev.get("description") or "Disaster incident verified via multi-source intelligence."
+    loc_str = (
+        (f"{loc.get('district')}, {loc.get('state')}" if loc.get('district') and loc.get('state') else loc.get('state'))
+        if isinstance(loc, dict) and (loc.get('district') or loc.get('state')) else "India"
+    )
+
+    doc_id = str(ev.get("_id")) if ev.get("_id") else f"news_{epoch_ts}_{lat}_{lon}"
+    event_key = ev.get("event_id") or ev.get("article_id") or doc_id
+
+    return {
+        "id": event_key,
+        "event_id": event_key,
+        "article_id": ev.get("article_id") or event_key,
+        "db_id": doc_id,
+        "title": title[:140],
+        "description": desc,
+        "category": cat_display,
+        "raw_category": cat_slug,
+        "latitude": round(lat, 4) if has_coords else None,
+        "longitude": round(lon, 4) if has_coords else None,
+        "has_coordinates": has_coords,
+        "location_status": coord_precision if has_coords else "unresolved",
+        "date": d_str,
+        "time": t_str,
+        "datetime": iso_dt,
+        "timestamp": epoch_ts,
+        "location": loc_str,
+        "state": loc.get("state") if isinstance(loc, dict) else "",
+        "district": loc.get("district") if isinstance(loc, dict) else "",
+        "city": loc.get("city") if isinstance(loc, dict) else "",
+        "severity": sev,
+        "status": stat,
+        "source": "GNEWS",
+        "source_group": "news",
+        "source_label": "Verified Disaster Intelligence",
+        "source_url": ev.get("url") or "",
+        "image": ev.get("image") or None,
+        "helpline": "1070 / 112",
+        "response_units": ["District Disaster Management Authority (DDMA)", "Local First Responders"],
+        "published_at": ev.get("published_at"),
+        "event_time": ev.get("event_time") or iso_dt,
+        "last_updated_at": ev.get("processed_at") or iso_dt,
+        "ingested_at": ev.get("processed_at") or ev.get("first_seen_at") or iso_dt,
+        "metadata": {
+            "confidence": ev.get("confidence"),
+            "incident_date": ev.get("incident_date"),
+            "coord_precision": coord_precision,
+        },
+    }
+
+
+def _normalize_incident_doc(
+    ir: Dict[str, Any],
+    iso_dt: str,
+    epoch_ts: float,
+    d_str: str,
+    t_str: str,
+) -> Dict[str, Any]:
+    """Normalizes an incident_reports MongoDB document into the unified event schema."""
+    lat, lon, coord_precision = extract_incident_report_coordinates(ir)
+    has_coords = lat is not None and lon is not None
+    loc = ir.get("location") or {}
+
+    raw_type = ir.get("event_type") or "other"
+    cat_display, cat_slug = map_category(raw_type)
+    sev = map_severity(ir.get("severity"))
+    stat = map_status(ir.get("status"))
+
+    address_text = loc.get("address") if isinstance(loc, dict) else ""
+    state_text = loc.get("state") if isinstance(loc, dict) else ""
+    district_text = loc.get("district") if isinstance(loc, dict) else ""
+
+    if not state_text and address_text:
+        det = detect_locations(address_text)
+        if det.get("states"):
+            state_text = det["states"][0]
+        if det.get("cities") and not district_text:
+            district_text = det["cities"][0]
+
+    desc = ir.get("description") or f"Citizen incident report submitted for {cat_display}."
+    title = f"{cat_display} Report — {district_text or state_text or 'Citizen Report'}"
+
+    doc_id = str(ir.get("_id")) if ir.get("_id") else f"report_{epoch_ts}_{lat}_{lon}"
+    event_key = ir.get("report_id") or doc_id
+
+    return {
+        "id": event_key,
+        "event_id": event_key,
+        "article_id": ir.get("article_id") or event_key,
+        "db_id": doc_id,
+        "title": title[:140],
+        "description": desc,
+        "category": cat_display,
+        "raw_category": cat_slug,
+        "latitude": round(lat, 4) if has_coords else None,
+        "longitude": round(lon, 4) if has_coords else None,
+        "has_coordinates": has_coords,
+        "location_status": coord_precision if has_coords else "unresolved",
+        "date": d_str,
+        "time": t_str,
+        "datetime": iso_dt,
+        "timestamp": epoch_ts,
+        "location": address_text or state_text or "Citizen Reported Incident",
+        "state": state_text,
+        "district": district_text,
+        "city": loc.get("city") if isinstance(loc, dict) else "",
+        "severity": sev,
+        "status": stat,
+        "source": "CITIZEN_REPORT",
+        "source_group": "citizen",
+        "source_label": "Verified Citizen Report",
+        "source_url": "",
+        "image": (ir.get("images")[0].get("url") if ir.get("images") and isinstance(ir.get("images"), list) and isinstance(ir.get("images")[0], dict) else None),
+        "helpline": "1070 / 112",
+        "response_units": ["District Emergency Operation Center (DEOC)", "Local First Responders"],
+        "metadata": {
+            "user_name": ir.get("user_name"),
+            "report_id": ir.get("report_id"),
+            "coord_precision": coord_precision,
+        },
+    }
+
+
 def get_unified_events(
     category: Optional[str] = None,
     severity: Optional[str] = None,
@@ -527,26 +903,7 @@ def get_unified_events(
                     ]
                 }
 
-            eq_projection = {
-                "_id": 1,
-                "event_id": 1,
-                "latitude": 1,
-                "longitude": 1,
-                "magnitude": 1,
-                "location": 1,
-                "region": 1,
-                "depth_km": 1,
-                "origin_time": 1,
-                "origin_timestamp": 1,
-                "status": 1,
-                "relevance": 1,
-                "relevance_details": 1,
-                "source_url": 1,
-                "felt_report_url": 1,
-                "created_at": 1,
-            }
-
-            eq_cursor = list(db["earthquakes"].find(eq_query, eq_projection).sort("origin_timestamp", -1))
+            eq_cursor = db["earthquakes"].find(eq_query, _EQ_PROJECTION).sort("origin_timestamp", -1)
             for eq in eq_cursor:
                 # Time normalization
                 time_res = normalize_event_time(eq)
@@ -562,73 +919,10 @@ def get_unified_events(
                     if end_epoch is not None and epoch_ts >= end_epoch:
                         continue
 
-                # Coordinate validation (DO NOT discard if missing)
-                raw_lat = eq.get("latitude")
-                raw_lon = eq.get("longitude")
-                lat = None
-                lon = None
-                has_coords = False
-                loc_status = "missing"
-
-                if raw_lat is not None and raw_lon is not None:
-                    try:
-                        flat = float(raw_lat)
-                        flon = float(raw_lon)
-                        if -90 <= flat <= 90 and -180 <= flon <= 180:
-                            lat = round(flat, 4)
-                            lon = round(flon, 4)
-                            has_coords = True
-                            loc_status = "exact"
-                    except (ValueError, TypeError):
-                        pass
-
-                mag = eq.get("magnitude") or 3.5
-                cat_display, cat_slug = map_category("earthquake")
-                sev = map_severity(None, magnitude=mag)
-                stat = map_status(eq.get("status"))
-
-                location_name = eq.get("location") or eq.get("region") or "Seismic Epicenter"
-                region_name = eq.get("region") or ""
-
-                doc_id = str(eq.get("_id")) if eq.get("_id") else f"eq_{epoch_ts}_{lat}_{lon}"
-                event_key = eq.get("event_id") or doc_id
-
-                all_events.append({
-                    "id": event_key,
-                    "db_id": doc_id,
-                    "title": f"M{mag:.1f} Earthquake — {region_name or location_name}",
-                    "description": f"Magnitude {mag:.1f} seismic event recorded at depth {eq.get('depth_km', 10)} km. Agency: National Center for Seismology (Govt. of India). Location: {location_name}.",
-                    "category": cat_display,
-                    "raw_category": cat_slug,
-                    "latitude": lat,
-                    "longitude": lon,
-                    "has_coordinates": has_coords,
-                    "location_status": loc_status,
-                    "date": d_str,
-                    "time": t_str,
-                    "datetime": iso_dt,
-                    "timestamp": epoch_ts,
-                    "location": location_name,
-                    "state": eq.get("relevance_details", {}).get("detected_states", [region_name])[0] if eq.get("relevance_details", {}).get("detected_states") else region_name,
-                    "district": eq.get("relevance_details", {}).get("detected_cities", [""])[0] if eq.get("relevance_details", {}).get("detected_cities") else "",
-                    "city": "",
-                    "severity": sev,
-                    "status": stat,
-                    "source": "NCS_RISEQ",
-                    "source_group": "ncs",
-                    "source_label": "National Center for Seismology",
-                    "source_url": eq.get("source_url") or eq.get("felt_report_url") or "https://riseq.seismo.gov.in/riseq/earthquake",
-                    "image": None,
-                    "helpline": "1070 / 112",
-                    "response_units": ["National Center for Seismology (NCS)", "National Disaster Response Force (NDRF)"],
-                    "metadata": {
-                        "magnitude": mag,
-                        "depth_km": eq.get("depth_km", 10),
-                        "relevance": eq.get("relevance", "INDIA"),
-                    }
-                })
+                normalized = _normalize_earthquake_doc(eq, iso_dt, epoch_ts, d_str, t_str)
+                all_events.append(normalized)
                 eq_count += 1
-                if has_coords:
+                if normalized["has_coordinates"]:
                     eq_mapped += 1
         except Exception as e:
             logger.error(f"Error reading earthquakes collection: {e}")
@@ -649,39 +943,7 @@ def get_unified_events(
                     ]
                 }
 
-            sa_projection = {
-                "_id": 1,
-                "event_id": 1,
-                "alert_id": 1,
-                "latitude": 1,
-                "longitude": 1,
-                "location": 1,
-                "disaster_type": 1,
-                "event": 1,
-                "severity": 1,
-                "status": 1,
-                "headline": 1,
-                "title": 1,
-                "description": 1,
-                "instruction": 1,
-                "area_description": 1,
-                "sender_name": 1,
-                "source_authority": 1,
-                "link": 1,
-                "source_url": 1,
-                "polygon": 1,
-                "circle": 1,
-                "sent_at": 1,
-                "published_at": 1,
-                "effective_at": 1,
-                "event_time": 1,
-                "event_timestamp": 1,
-                "created_at": 1,
-                "urgency": 1,
-                "certainty": 1,
-            }
-
-            sa_cursor = list(db["sachet_alerts"].find(sa_query, sa_projection).sort("event_timestamp", -1))
+            sa_cursor = db["sachet_alerts"].find(sa_query, _SACHET_PROJECTION).sort("event_timestamp", -1)
             for sa in sa_cursor:
                 # Time normalization
                 time_res = normalize_event_time(sa)
@@ -697,62 +959,10 @@ def get_unified_events(
                     if end_epoch is not None and epoch_ts >= end_epoch:
                         continue
 
-                # Coordinate extraction (non-destructive)
-                lat, lon, coord_precision = extract_sachet_coordinates(sa)
-                has_coords = lat is not None and lon is not None
-                loc = sa.get("location") or {}
-
-                raw_type = sa.get("disaster_type") or sa.get("event") or "Alert"
-                cat_display, cat_slug = map_category(raw_type)
-                sev = map_severity(sa.get("severity"))
-                stat = map_status(sa.get("status"))
-
-                title = sa.get("headline") or sa.get("title") or f"{cat_display} Warning"
-                desc = sa.get("description") or sa.get("instruction") or "Official disaster advisory issued by State/National Disaster Management Authority."
-                area_desc = sa.get("area_description") or (loc.get("district") if isinstance(loc, dict) else "") or (loc.get("state") if isinstance(loc, dict) else "") or "India"
-
-                doc_id = str(sa.get("_id")) if sa.get("_id") else f"sachet_{epoch_ts}_{lat}_{lon}"
-                event_key = sa.get("event_id") or sa.get("alert_id") or doc_id
-
-                all_events.append({
-                    "id": event_key,
-                    "event_id": event_key,
-                    "article_id": ev.get("article_id") or event_key,
-                    "db_id": doc_id,
-                    "title": title[:140],
-                    "description": desc,
-                    "category": cat_display,
-                    "raw_category": cat_slug,
-                    "latitude": round(lat, 4) if has_coords else None,
-                    "longitude": round(lon, 4) if has_coords else None,
-                    "has_coordinates": has_coords,
-                    "location_status": coord_precision if has_coords else "unresolved",
-                    "date": d_str,
-                    "time": t_str,
-                    "datetime": iso_dt,
-                    "timestamp": epoch_ts,
-                    "location": area_desc,
-                    "state": loc.get("state") if isinstance(loc, dict) else (sa.get("state") or ""),
-                    "district": loc.get("district") if isinstance(loc, dict) else (sa.get("district") or ""),
-                    "city": loc.get("city") if isinstance(loc, dict) else "",
-                    "severity": sev,
-                    "status": stat,
-                    "source": "NDMA_SACHET",
-                    "source_group": "sachet",
-                    "source_label": sa.get("sender_name") or sa.get("source_authority") or "NDMA SACHET Alert",
-                    "source_url": sa.get("link") or sa.get("source_url") or "https://sachet.ndma.gov.in",
-                    "image": None,
-                    "helpline": "1070 / 112",
-                    "response_units": ["State Disaster Management Authority (SDMA)", "State Disaster Response Force (SDRF)"],
-                    "metadata": {
-                        "urgency": sa.get("urgency"),
-                        "certainty": sa.get("certainty"),
-                        "polygon": sa.get("polygon"),
-                        "coord_precision": coord_precision,
-                    }
-                })
+                normalized = _normalize_sachet_doc(sa, iso_dt, epoch_ts, d_str, t_str)
+                all_events.append(normalized)
                 sachet_count += 1
-                if has_coords:
+                if normalized["has_coordinates"]:
                     sachet_mapped += 1
         except Exception as e:
             logger.error(f"Error reading sachet_alerts collection: {e}")
@@ -775,28 +985,7 @@ def get_unified_events(
                     ]
                 }
 
-            news_projection = {
-                "_id": 1,
-                "event_id": 1,
-                "article_id": 1,
-                "latitude": 1,
-                "longitude": 1,
-                "location": 1,
-                "disaster_type": 1,
-                "severity": 1,
-                "status": 1,
-                "title": 1,
-                "description": 1,
-                "url": 1,
-                "image": 1,
-                "confidence": 1,
-                "incident_date": 1,
-                "processed_at": 1,
-                "published_at": 1,
-                "first_seen_at": 1,
-            }
-
-            news_cursor = list(db["disaster_events"].find(news_query, news_projection).sort("processed_at", -1))
+            news_cursor = db["disaster_events"].find(news_query, _NEWS_PROJECTION).sort("processed_at", -1)
             for ev in news_cursor:
                 # Time normalization
                 time_res = normalize_event_time(ev)
@@ -812,68 +1001,10 @@ def get_unified_events(
                     if end_epoch is not None and epoch_ts >= end_epoch:
                         continue
 
-                # Coordinate extraction (non-destructive)
-                lat, lon, coord_precision = extract_news_coordinates(ev)
-                has_coords = lat is not None and lon is not None
-                loc = ev.get("location") or {}
-
-                raw_type = ev.get("disaster_type") or "disaster"
-                cat_display, cat_slug = map_category(raw_type)
-                sev = map_severity(ev.get("severity"))
-                stat = map_status(ev.get("status"))
-
-                title = ev.get("title") or f"{cat_display} Incident"
-                desc = ev.get("description") or "Disaster incident verified via multi-source intelligence."
-                loc_str = (
-                    (f"{loc.get('district')}, {loc.get('state')}" if loc.get('district') and loc.get('state') else loc.get('state'))
-                    if isinstance(loc, dict) and (loc.get('district') or loc.get('state')) else "India"
-                )
-
-                doc_id = str(ev.get("_id")) if ev.get("_id") else f"news_{epoch_ts}_{lat}_{lon}"
-                event_key = ev.get("event_id") or ev.get("article_id") or doc_id
-
-                all_events.append({
-                    "id": event_key,
-                    "event_id": event_key,
-                    "article_id": ev.get("article_id") or event_key,
-                    "db_id": doc_id,
-                    "title": title[:140],
-                    "description": desc,
-                    "category": cat_display,
-                    "raw_category": cat_slug,
-                    "latitude": round(lat, 4) if has_coords else None,
-                    "longitude": round(lon, 4) if has_coords else None,
-                    "has_coordinates": has_coords,
-                    "location_status": coord_precision if has_coords else "unresolved",
-                    "date": d_str,
-                    "time": t_str,
-                    "datetime": iso_dt,
-                    "timestamp": epoch_ts,
-                    "location": loc_str,
-                    "state": loc.get("state") if isinstance(loc, dict) else "",
-                    "district": loc.get("district") if isinstance(loc, dict) else "",
-                    "city": loc.get("city") if isinstance(loc, dict) else "",
-                    "severity": sev,
-                    "status": stat,
-                    "source": "GNEWS",
-                    "source_group": "news",
-                    "source_label": "Verified Disaster Intelligence",
-                    "source_url": ev.get("url") or "",
-                    "image": ev.get("image") or None,
-                    "helpline": "1070 / 112",
-                    "response_units": ["District Disaster Management Authority (DDMA)", "Local First Responders"],
-                    "published_at": ev.get("published_at"),
-                    "event_time": ev.get("event_time") or iso_dt,
-                    "last_updated_at": ev.get("processed_at") or iso_dt,
-                    "ingested_at": ev.get("processed_at") or ev.get("first_seen_at") or iso_dt,
-                    "metadata": {
-                        "confidence": ev.get("confidence"),
-                        "incident_date": ev.get("incident_date"),
-                        "coord_precision": coord_precision,
-                    }
-                })
+                normalized = _normalize_news_doc(ev, iso_dt, epoch_ts, d_str, t_str)
+                all_events.append(normalized)
                 news_count += 1
-                if has_coords:
+                if normalized["has_coordinates"]:
                     news_mapped += 1
         except Exception as e:
             logger.error(f"Error reading disaster_events collection: {e}")
@@ -894,7 +1025,7 @@ def get_unified_events(
                     ]
                 }
 
-            ir_cursor = list(db["incident_reports"].find(ir_query).sort("created_at", -1))
+            ir_cursor = db["incident_reports"].find(ir_query, _INCIDENT_PROJECTION).sort("created_at", -1)
             for ir in ir_cursor:
                 # Time normalization
                 time_res = normalize_event_time(ir)
@@ -910,70 +1041,10 @@ def get_unified_events(
                     if end_epoch is not None and epoch_ts >= end_epoch:
                         continue
 
-                lat, lon, coord_precision = extract_incident_report_coordinates(ir)
-                has_coords = lat is not None and lon is not None
-                loc = ir.get("location") or {}
-
-                raw_type = ir.get("event_type") or "other"
-                cat_display, cat_slug = map_category(raw_type)
-                sev = map_severity(ir.get("severity"))
-                stat = map_status(ir.get("status"))
-
-                address_text = loc.get("address") if isinstance(loc, dict) else ""
-                state_text = loc.get("state") if isinstance(loc, dict) else ""
-                district_text = loc.get("district") if isinstance(loc, dict) else ""
-
-                if not state_text and address_text:
-                    det = detect_locations(address_text)
-                    if det.get("states"):
-                        state_text = det["states"][0]
-                    if det.get("cities") and not district_text:
-                        district_text = det["cities"][0]
-
-                desc = ir.get("description") or f"Citizen incident report submitted for {cat_display}."
-                title = f"{cat_display} Report — {district_text or state_text or 'Citizen Report'}"
-
-                doc_id = str(ir.get("_id")) if ir.get("_id") else f"report_{epoch_ts}_{lat}_{lon}"
-                event_key = ir.get("report_id") or doc_id
-
-                all_events.append({
-                    "id": event_key,
-                    "event_id": event_key,
-                    "article_id": ev.get("article_id") or event_key,
-                    "db_id": doc_id,
-                    "title": title[:140],
-                    "description": desc,
-                    "category": cat_display,
-                    "raw_category": cat_slug,
-                    "latitude": round(lat, 4) if has_coords else None,
-                    "longitude": round(lon, 4) if has_coords else None,
-                    "has_coordinates": has_coords,
-                    "location_status": coord_precision if has_coords else "unresolved",
-                    "date": d_str,
-                    "time": t_str,
-                    "datetime": iso_dt,
-                    "timestamp": epoch_ts,
-                    "location": address_text or state_text or "Citizen Reported Incident",
-                    "state": state_text,
-                    "district": district_text,
-                    "city": loc.get("city") if isinstance(loc, dict) else "",
-                    "severity": sev,
-                    "status": stat,
-                    "source": "CITIZEN_REPORT",
-                    "source_group": "citizen",
-                    "source_label": "Verified Citizen Report",
-                    "source_url": "",
-                    "image": (ir.get("images")[0].get("url") if ir.get("images") and isinstance(ir.get("images"), list) and isinstance(ir.get("images")[0], dict) else None),
-                    "helpline": "1070 / 112",
-                    "response_units": ["District Emergency Operation Center (DEOC)", "Local First Responders"],
-                    "metadata": {
-                        "user_name": ir.get("user_name"),
-                        "report_id": ir.get("report_id"),
-                        "coord_precision": coord_precision,
-                    }
-                })
+                normalized = _normalize_incident_doc(ir, iso_dt, epoch_ts, d_str, t_str)
+                all_events.append(normalized)
                 citizen_count += 1
-                if has_coords:
+                if normalized["has_coordinates"]:
                     citizen_mapped += 1
         except Exception as e:
             logger.error(f"Error reading incident_reports collection: {e}")
@@ -1079,10 +1150,32 @@ def get_unified_events(
 
 
 def get_event_by_id(event_id: str) -> Optional[Dict[str, Any]]:
-    """Retrieves a single unified event by its unique deterministic ID or db_id."""
-    all_res = get_unified_events(limit=None, time_range="all")
-    clean_id = str(event_id).strip()
-    for ev in all_res.get("events", []):
-        if str(ev.get("id")) == clean_id or str(ev.get("db_id")) == clean_id:
-            return ev
+    """Retrieves a single unified event by its unique deterministic ID or db_id via targeted lookups."""
+    clean_id = str(event_id or "").strip()
+    if not clean_id:
+        return None
+
+    oid = ObjectId(clean_id) if ObjectId.is_valid(clean_id) else None
+
+    lookups = (
+        ("earthquakes", [{"event_id": clean_id}], _EQ_PROJECTION, _normalize_earthquake_doc),
+        ("sachet_alerts", [{"event_id": clean_id}, {"alert_id": clean_id}], _SACHET_PROJECTION, _normalize_sachet_doc),
+        ("disaster_events", [{"event_id": clean_id}, {"article_id": clean_id}], _NEWS_PROJECTION, _normalize_news_doc),
+        ("incident_reports", [{"report_id": clean_id}], _INCIDENT_PROJECTION, _normalize_incident_doc),
+    )
+
+    for coll_name, id_clauses, projection, normalizer in lookups:
+        or_clauses = list(id_clauses)
+        if oid is not None:
+            or_clauses.append({"_id": oid})
+        try:
+            doc = db[coll_name].find_one({"$or": or_clauses}, projection)
+        except Exception as e:
+            logger.error(f"Error looking up event '{clean_id}' in {coll_name}: {e}")
+            continue
+        if doc:
+            time_res = normalize_event_time(doc)
+            iso_dt, epoch_ts, d_str, t_str = time_res if time_res else ("", 0.0, "", "")
+            return normalizer(doc, iso_dt, epoch_ts, d_str, t_str)
+
     return None

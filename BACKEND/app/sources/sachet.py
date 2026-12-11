@@ -15,6 +15,7 @@ import time
 import hashlib
 import logging
 import email.utils
+import threading
 import urllib3
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
@@ -47,7 +48,7 @@ SACHET_DEFAULT_URL = "https://sachet.ndma.gov.in/cap_public_website/rss/rss_indi
 SACHET_RSS_URL = os.getenv("SACHET_RSS_URL", SACHET_DEFAULT_URL)
 SACHET_TIMEOUT = int(os.getenv("SACHET_TIMEOUT", "20"))
 SACHET_CAP_TIMEOUT = int(os.getenv("SACHET_CAP_TIMEOUT", "8"))
-SACHET_MAX_CAP_WORKERS = int(os.getenv("SACHET_MAX_CAP_WORKERS", "8"))
+SACHET_MAX_CAP_WORKERS = int(os.getenv("SACHET_MAX_CAP_WORKERS", "4"))
 SACHET_VERIFY_SSL = os.getenv("SACHET_VERIFY_SSL", "false").lower() in ("true", "1", "yes")
 
 HTTP_HEADERS = {
@@ -393,6 +394,34 @@ class SACHETSource:
         self.verify_ssl = verify_ssl
         self.session = requests.Session()
         self.session.headers.update(HTTP_HEADERS)
+        self._thread_local = threading.local()
+        self._worker_sessions: List[requests.Session] = []
+        self._sessions_lock = threading.Lock()
+
+    def _get_worker_session(self) -> requests.Session:
+        """Returns a thread-local requests.Session so worker threads never share a single Session."""
+        sess = getattr(self._thread_local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update(HTTP_HEADERS)
+            self._thread_local.session = sess
+            with self._sessions_lock:
+                self._worker_sessions.append(sess)
+        return sess
+
+    def close(self) -> None:
+        """Closes main and worker HTTP sessions."""
+        try:
+            self.session.close()
+        except Exception:
+            pass
+        with self._sessions_lock:
+            for sess in self._worker_sessions:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+            self._worker_sessions.clear()
 
     def fetch_rss(
         self,
@@ -418,25 +447,25 @@ class SACHETSource:
         for attempt in range(1, max_retries + 1):
             try:
                 logger.info(f"[SACHET] Fetching India CAP RSS feed from {self.rss_url} (attempt {attempt}/{max_retries})")
-                resp = self.session.get(
+                with self.session.get(
                     self.rss_url,
                     headers=headers,
                     timeout=self.timeout,
                     verify=self.verify_ssl,
-                )
+                ) as resp:
+                    if resp.status_code == 304:
+                        logger.info("[SACHET] HTTP 304 Not Modified. Feed has not changed.")
+                        return "not_modified", None, cached_etag, cached_last_modified, None
 
-                if resp.status_code == 304:
-                    logger.info("[SACHET] HTTP 304 Not Modified. Feed has not changed.")
-                    return "not_modified", None, cached_etag, cached_last_modified, None
+                    if resp.status_code == 200:
+                        etag = resp.headers.get("ETag")
+                        last_mod = resp.headers.get("Last-Modified")
+                        content = resp.content
+                        logger.info(f"[SACHET] HTTP 200 OK. Received {len(content)} bytes (ETag: {etag})")
+                        return "success", content, etag, last_mod, None
 
-                if resp.status_code == 200:
-                    etag = resp.headers.get("ETag")
-                    last_mod = resp.headers.get("Last-Modified")
-                    logger.info(f"[SACHET] HTTP 200 OK. Received {len(resp.content)} bytes (ETag: {etag})")
-                    return "success", resp.content, etag, last_mod, None
-
-                last_error = f"HTTP status {resp.status_code}"
-                logger.warning(f"[SACHET] Attempt {attempt} returned {last_error}")
+                    last_error = f"HTTP status {resp.status_code}"
+                    logger.warning(f"[SACHET] Attempt {attempt} returned {last_error}")
 
             except (requests.Timeout, requests.ConnectionError) as net_err:
                 last_error = f"Network error: {net_err}"
@@ -454,27 +483,28 @@ class SACHETSource:
         """Fetches and parses a single CAP XML document with optional polygon fetching."""
         if not link_url:
             return {}
+        sess = self._get_worker_session()
         try:
-            resp = self.session.get(
+            with sess.get(
                 link_url,
                 timeout=self.cap_timeout,
                 verify=self.verify_ssl,
-            )
-            if resp.status_code == 200:
-                cap_data = parse_cap_xml_alert(resp.content, source_link=link_url)
-                
-                # If polygon is not directly inline in CAP XML, but a Polygon URL is provided, fetch it
-                poly_url = cap_data.get("polygon_url") or polygon_fallback_url
-                if poly_url and not cap_data.get("polygon"):
-                    try:
-                        p_resp = self.session.get(poly_url, timeout=self.cap_timeout, verify=self.verify_ssl)
-                        if p_resp.status_code == 200:
-                            poly_str = parse_polygon_xml(p_resp.content)
-                            if poly_str:
-                                cap_data["polygon"] = poly_str
-                    except Exception:
-                        pass
-                return cap_data
+            ) as resp:
+                if resp.status_code == 200:
+                    cap_data = parse_cap_xml_alert(resp.content, source_link=link_url)
+
+                    # If polygon is not directly inline in CAP XML, but a Polygon URL is provided, fetch it
+                    poly_url = cap_data.get("polygon_url") or polygon_fallback_url
+                    if poly_url and not cap_data.get("polygon"):
+                        try:
+                            with sess.get(poly_url, timeout=self.cap_timeout, verify=self.verify_ssl) as p_resp:
+                                if p_resp.status_code == 200:
+                                    poly_str = parse_polygon_xml(p_resp.content)
+                                    if poly_str:
+                                        cap_data["polygon"] = poly_str
+                        except Exception:
+                            pass
+                    return cap_data
         except Exception as e:
             logger.debug(f"[SACHET] Sub-fetch failed for {link_url}: {e}")
         return {}
@@ -749,48 +779,51 @@ def scrape_sachet_alerts(
 ) -> Dict[str, Any]:
     """Helper function to execute SACHET RSS scraping cycle."""
     source = SACHETSource(rss_url=rss_url, timeout=timeout)
-    status, rss_bytes, new_etag, new_last_mod, err_msg = source.fetch_rss(
-        cached_etag=cached_etag,
-        cached_last_modified=cached_last_modified,
-        force_refresh=force_refresh,
-    )
+    try:
+        status, rss_bytes, new_etag, new_last_mod, err_msg = source.fetch_rss(
+            cached_etag=cached_etag,
+            cached_last_modified=cached_last_modified,
+            force_refresh=force_refresh,
+        )
 
-    if status == "not_modified":
+        if status == "not_modified":
+            return {
+                "status": "not_modified",
+                "source": "NDMA_SACHET",
+                "etag": cached_etag,
+                "last_modified": cached_last_modified,
+                "events": [],
+                "total_items": 0,
+                "within_30_days": 0,
+            }
+
+        if status != "success" or not rss_bytes:
+            return {
+                "status": "error",
+                "source": "NDMA_SACHET",
+                "error": err_msg or "Failed to fetch RSS XML",
+                "events": [],
+                "total_items": 0,
+                "within_30_days": 0,
+            }
+
+        events, total_items, within_30d = source.parse_feed_and_normalize(
+            rss_bytes,
+            reference_now=reference_now,
+            filter_30_days=True,
+            fetch_underlying_cap=True,
+            known_unchanged_guids=known_unchanged_guids,
+        )
+
         return {
-            "status": "not_modified",
+            "status": "success",
             "source": "NDMA_SACHET",
-            "etag": cached_etag,
-            "last_modified": cached_last_modified,
-            "events": [],
-            "total_items": 0,
-            "within_30_days": 0,
+            "etag": new_etag,
+            "last_modified": new_last_mod,
+            "total_items": total_items,
+            "within_30_days": within_30d,
+            "count": len(events),
+            "events": events,
         }
-
-    if status != "success" or not rss_bytes:
-        return {
-            "status": "error",
-            "source": "NDMA_SACHET",
-            "error": err_msg or "Failed to fetch RSS XML",
-            "events": [],
-            "total_items": 0,
-            "within_30_days": 0,
-        }
-
-    events, total_items, within_30d = source.parse_feed_and_normalize(
-        rss_bytes,
-        reference_now=reference_now,
-        filter_30_days=True,
-        fetch_underlying_cap=True,
-        known_unchanged_guids=known_unchanged_guids,
-    )
-
-    return {
-        "status": "success",
-        "source": "NDMA_SACHET",
-        "etag": new_etag,
-        "last_modified": new_last_mod,
-        "total_items": total_items,
-        "within_30_days": within_30d,
-        "count": len(events),
-        "events": events,
-    }
+    finally:
+        source.close()

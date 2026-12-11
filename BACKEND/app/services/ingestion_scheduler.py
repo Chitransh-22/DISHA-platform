@@ -24,6 +24,7 @@ import random
 import asyncio
 import logging
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, Optional, List, Callable
@@ -51,6 +52,7 @@ from app.services.gemini_quota_manager import quota_manager
 from app.services.earthquake_service import sync_earthquakes_pipeline
 from app.services.sachet_service import sync_sachet_pipeline
 from app.services.fetch_gnews import fetch_gnews
+from app.utils.memory_monitor import track_pipeline_memory
 
 logger = logging.getLogger("disha.ingestion_scheduler")
 if not logger.handlers:
@@ -149,26 +151,32 @@ def run_gnews_ingestion(is_scheduled: bool = True, max_retries: int = 2) -> Dict
         }
 
     try:
-        last_err = None
+        last_err_msg: Optional[str] = None
         summary = None
+        mem_telemetry: Dict[str, Any] = {}
 
         for attempt in range(1, max_retries + 1):
+            last_err_msg = None
             try:
                 logger.info(f"[Scheduler] Executing GNews Ingestion (Attempt {attempt}/{max_retries})...")
                 # Run GNews pipeline
-                summary = fetch_gnews()
+                with track_pipeline_memory(source, f"{run_id}_a{attempt}") as mem_ctx:
+                    summary = fetch_gnews()
+                    if summary:
+                        mem_ctx["records_processed"] = summary.get("articles_fetched", 0)
+                mem_telemetry = mem_ctx.get("telemetry", {})
                 if summary and summary.get("status") in ("success", "completed", "ok"):
                     break
             except Exception as err:
-                last_err = err
+                last_err_msg = str(err)
                 jitter = random.uniform(1.0, 3.0)
                 backoff = (2.0 ** attempt) + jitter
-                logger.warning(f"[Scheduler] GNews attempt {attempt} failed: {err}. Backing off {backoff:.1f}s...")
+                logger.warning(f"[Scheduler] GNews attempt {attempt} failed: {last_err_msg}. Backing off {backoff:.1f}s...")
                 time.sleep(backoff)
 
         finished_at = datetime.now(timezone.utc)
 
-        if summary and not last_err:
+        if summary and not last_err_msg:
             # Advance watermark to current run time
             advance_checkpoint(
                 source=source,
@@ -179,6 +187,9 @@ def run_gnews_ingestion(is_scheduled: bool = True, max_retries: int = 2) -> Dict
             chk_after = get_checkpoint(source).get("last_successful_timestamp")
 
             ai_telem = quota_manager.get_telemetry()
+            run_details = dict(summary)
+            if mem_telemetry:
+                run_details["memory_telemetry"] = mem_telemetry
             log_pipeline_run(
                 source=source,
                 run_id=run_id,
@@ -191,11 +202,11 @@ def run_gnews_ingestion(is_scheduled: bool = True, max_retries: int = 2) -> Dict
                 checkpoint_before=chk_before,
                 checkpoint_after=chk_after,
                 ai_telemetry=ai_telem,
-                details=summary,
+                details=run_details,
             )
             return {"source": source, "status": "success", "run_id": run_id, "summary": summary}
         else:
-            err_msg = str(last_err) if last_err else "GNews pipeline did not return success"
+            err_msg = last_err_msg or "GNews pipeline did not return success"
             record_failed_run(source=source, error_message=err_msg)
             log_pipeline_run(
                 source=source,
@@ -236,25 +247,31 @@ def run_earthquake_ingestion(is_scheduled: bool = True, max_retries: int = 2) ->
         }
 
     try:
-        last_err = None
+        last_err_msg: Optional[str] = None
         summary = None
+        mem_telemetry: Dict[str, Any] = {}
 
         for attempt in range(1, max_retries + 1):
+            last_err_msg = None
             try:
                 logger.info(f"[Scheduler] Executing NCS Earthquake Ingestion (Attempt {attempt}/{max_retries})...")
-                summary = sync_earthquakes_pipeline()
+                with track_pipeline_memory(source, f"{run_id}_a{attempt}") as mem_ctx:
+                    summary = sync_earthquakes_pipeline()
+                    if summary:
+                        mem_ctx["records_processed"] = summary.get("scraped_count", summary.get("total_scraped", 0))
+                mem_telemetry = mem_ctx.get("telemetry", {})
                 if summary and summary.get("status") in ("success", "completed", "ok"):
                     break
             except Exception as err:
-                last_err = err
+                last_err_msg = str(err)
                 jitter = random.uniform(1.0, 2.0)
                 backoff = (2.0 ** attempt) + jitter
-                logger.warning(f"[Scheduler] Earthquake attempt {attempt} failed: {err}. Backing off {backoff:.1f}s...")
+                logger.warning(f"[Scheduler] Earthquake attempt {attempt} failed: {last_err_msg}. Backing off {backoff:.1f}s...")
                 time.sleep(backoff)
 
         finished_at = datetime.now(timezone.utc)
 
-        if summary and not last_err:
+        if summary and not last_err_msg:
             advance_checkpoint(
                 source=source,
                 last_event_time=finished_at,
@@ -263,6 +280,9 @@ def run_earthquake_ingestion(is_scheduled: bool = True, max_retries: int = 2) ->
             )
             chk_after = get_checkpoint(source).get("last_successful_timestamp")
 
+            run_details = dict(summary)
+            if mem_telemetry:
+                run_details["memory_telemetry"] = mem_telemetry
             log_pipeline_run(
                 source=source,
                 run_id=run_id,
@@ -274,11 +294,11 @@ def run_earthquake_ingestion(is_scheduled: bool = True, max_retries: int = 2) ->
                 records_updated=summary.get("updated_count", 0),
                 checkpoint_before=chk_before,
                 checkpoint_after=chk_after,
-                details=summary,
+                details=run_details,
             )
             return {"source": source, "status": "success", "run_id": run_id, "summary": summary}
         else:
-            err_msg = str(last_err) if last_err else "Earthquake pipeline did not return success"
+            err_msg = last_err_msg or "Earthquake pipeline did not return success"
             record_failed_run(source=source, error_message=err_msg)
             log_pipeline_run(
                 source=source,
@@ -319,25 +339,31 @@ def run_sachet_ingestion(is_scheduled: bool = True, force_refresh: bool = False,
         }
 
     try:
-        last_err = None
+        last_err_msg: Optional[str] = None
         summary = None
+        mem_telemetry: Dict[str, Any] = {}
 
         for attempt in range(1, max_retries + 1):
+            last_err_msg = None
             try:
                 logger.info(f"[Scheduler] Executing NDMA SACHET Ingestion (Attempt {attempt}/{max_retries})...")
-                summary = sync_sachet_pipeline(force_refresh=force_refresh)
+                with track_pipeline_memory(source, f"{run_id}_a{attempt}") as mem_ctx:
+                    summary = sync_sachet_pipeline(force_refresh=force_refresh)
+                    if summary:
+                        mem_ctx["records_processed"] = summary.get("fetched", summary.get("total_scraped", 0))
+                mem_telemetry = mem_ctx.get("telemetry", {})
                 if summary and summary.get("status") in ("success", "not_modified", "completed", "ok"):
                     break
             except Exception as err:
-                last_err = err
+                last_err_msg = str(err)
                 jitter = random.uniform(1.0, 2.0)
                 backoff = (2.0 ** attempt) + jitter
-                logger.warning(f"[Scheduler] SACHET attempt {attempt} failed: {err}. Backing off {backoff:.1f}s...")
+                logger.warning(f"[Scheduler] SACHET attempt {attempt} failed: {last_err_msg}. Backing off {backoff:.1f}s...")
                 time.sleep(backoff)
 
         finished_at = datetime.now(timezone.utc)
 
-        if summary and not last_err:
+        if summary and not last_err_msg:
             advance_checkpoint(
                 source=source,
                 last_event_time=finished_at,
@@ -346,6 +372,9 @@ def run_sachet_ingestion(is_scheduled: bool = True, force_refresh: bool = False,
             )
             chk_after = get_checkpoint(source).get("last_successful_timestamp")
 
+            run_details = dict(summary)
+            if mem_telemetry:
+                run_details["memory_telemetry"] = mem_telemetry
             log_pipeline_run(
                 source=source,
                 run_id=run_id,
@@ -357,11 +386,11 @@ def run_sachet_ingestion(is_scheduled: bool = True, force_refresh: bool = False,
                 records_updated=summary.get("updated_count", 0),
                 checkpoint_before=chk_before,
                 checkpoint_after=chk_after,
-                details=summary,
+                details=run_details,
             )
             return {"source": source, "status": "success", "run_id": run_id, "summary": summary}
         else:
-            err_msg = str(last_err) if last_err else "SACHET pipeline did not return success"
+            err_msg = last_err_msg or "SACHET pipeline did not return success"
             record_failed_run(source=source, error_message=err_msg)
             log_pipeline_run(
                 source=source,
@@ -450,11 +479,20 @@ class IngestionScheduler:
     Automatically coordinates with distributed locks to avoid multi-worker duplication.
     """
 
+    _INITIAL_STAGGER_RANGES = {
+        "earthquakes": (25.0, 40.0),
+        "sachet": (75.0, 95.0),
+        "gnews": (135.0, 165.0),
+        "other_feeds": (190.0, 210.0),
+        "citizen_reports": (230.0, 250.0),
+    }
+
     def __init__(self):
         self._running = False
         self._tasks: List[asyncio.Task] = []
         self._next_runs: Dict[str, datetime] = {}
         self._last_runs: Dict[str, Dict[str, Any]] = {}
+        self._executor: Optional[ThreadPoolExecutor] = None
 
     def get_status(self) -> Dict[str, Any]:
         """Provides real-time scheduler operational health and upcoming intervals."""
@@ -503,19 +541,27 @@ class IngestionScheduler:
         interval_seconds = max(60, int(interval_hours * 3600))
         logger.info(f"[Scheduler] Registered '{source}' worker loop (Interval: {interval_hours}h / {interval_seconds}s, Enabled: {enabled})")
 
-        # Initial staggered jitter delay to avoid startup stampedes
-        stagger_sec = random.uniform(5.0, 20.0)
+        # Staggered initial startup delay per source so pipelines do not stampede RAM at boot
+        low, high = self._INITIAL_STAGGER_RANGES.get(source, (30.0, 60.0))
+        stagger_sec = random.uniform(low, high)
         self._next_runs[source] = datetime.now(timezone.utc) + timedelta(seconds=stagger_sec)
-        await asyncio.sleep(stagger_sec)
+        try:
+            await asyncio.sleep(stagger_sec)
+        except asyncio.CancelledError:
+            logger.info(f"[Scheduler] Worker loop for '{source}' cancelled during startup stagger.")
+            return
 
         while self._running:
             if enabled:
                 logger.info(f"[Scheduler] Starting scheduled cycle for '{source}'...")
                 try:
-                    # Run synchronous network/database ingestion in executor pool
+                    # Run synchronous network/database ingestion on serialized dedicated executor
                     loop = asyncio.get_running_loop()
-                    res = await loop.run_in_executor(None, runner_func)
+                    res = await loop.run_in_executor(self._executor, runner_func)
                     self._last_runs[source] = res
+                except asyncio.CancelledError:
+                    logger.info(f"[Scheduler] Worker loop for '{source}' cancelled.")
+                    break
                 except Exception as err:
                     logger.error(f"[Scheduler] Error executing '{source}' cycle: {err}", exc_info=True)
 
@@ -538,6 +584,8 @@ class IngestionScheduler:
             return
 
         self._running = True
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="disha-ingest")
         logger.info("[Scheduler] Initiating DISHA Automated Ingestion Scheduler background loops...")
 
         # 1. GNews (every 6 hours default)
@@ -577,6 +625,26 @@ class IngestionScheduler:
             if not t.done():
                 t.cancel()
         self._tasks.clear()
+        if self._executor is not None:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+            self._executor = None
+        logger.info("[Scheduler] DISHA Ingestion Scheduler stopped cleanly.")
+
+    async def astop(self, timeout: float = 5.0):
+        """Asynchronously cancels and awaits active worker loops, then shuts down executor."""
+        self._running = False
+        pending = [t for t in self._tasks if not t.done()]
+        for t in pending:
+            t.cancel()
+        if pending:
+            try:
+                await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=timeout)
+            except asyncio.TimeoutError:
+                logger.warning("[Scheduler] Timed out awaiting scheduler tasks cancellation.")
+        self._tasks.clear()
+        if self._executor is not None:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+            self._executor = None
         logger.info("[Scheduler] DISHA Ingestion Scheduler stopped cleanly.")
 
 

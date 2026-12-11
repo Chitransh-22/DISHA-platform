@@ -181,6 +181,7 @@ class Settings(BaseSettings):
     EARTHQUAKE_ENABLED: bool = Field(default=True, validation_alias=AliasChoices("EARTHQUAKE_ENABLED", "RISEQ_ENABLED"))
     SACHET_ENABLED: bool = Field(default=True, validation_alias=AliasChoices("SACHET_ENABLED"))
     OTHER_FEEDS_ENABLED: bool = Field(default=True, validation_alias=AliasChoices("OTHER_FEEDS_ENABLED"))
+    ENABLE_DEV_MAP_HTML: bool = Field(default=False, validation_alias=AliasChoices("ENABLE_DEV_MAP_HTML"))
 
     # Ingestion Overlap Windows (Hours)
     OVERLAP_WINDOW_HOURS_GNEWS: int = 24

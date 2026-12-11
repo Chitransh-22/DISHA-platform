@@ -19,6 +19,8 @@ Features:
 import math
 import time
 import logging
+import threading
+from collections import OrderedDict
 from typing import Dict, List, Any, Optional, Tuple
 import requests
 
@@ -33,10 +35,38 @@ OVERPASS_ENDPOINTS = [
     "https://overpass.kumi.systems/api/interpreter",
 ]
 
-# In-memory TTL Cache
+# In-memory bounded LRU + TTL Cache
 # Key: (round(lat, 3), round(lng, 3), radius_m) -> Value: (timestamp, data)
-_CACHE: Dict[Tuple[float, float, int], Tuple[float, Dict[str, Any]]] = {}
+_CACHE: "OrderedDict[Tuple[float, float, int], Tuple[float, Dict[str, Any]]]" = OrderedDict()
+_CACHE_LOCK = threading.Lock()
 _CACHE_TTL_SECONDS = 3600  # 1 hour cache
+_CACHE_MAXSIZE = 128
+
+
+def _cache_get(cache_key: Tuple[float, float, int], now: float) -> Optional[Dict[str, List[Dict[str, Any]]]]:
+    """Thread-safe cache lookup with active TTL eviction and LRU touch."""
+    with _CACHE_LOCK:
+        entry = _CACHE.get(cache_key)
+        if entry is None:
+            return None
+        cached_time, cached_data = entry
+        if now - cached_time >= _CACHE_TTL_SECONDS:
+            del _CACHE[cache_key]
+            return None
+        _CACHE.move_to_end(cache_key)
+        return cached_data
+
+
+def _cache_set(cache_key: Tuple[float, float, int], now: float, data: Dict[str, List[Dict[str, Any]]]) -> None:
+    """Thread-safe cache insert with active expired-entry purge and LRU bound."""
+    with _CACHE_LOCK:
+        expired = [k for k, (ts, _) in _CACHE.items() if now - ts >= _CACHE_TTL_SECONDS]
+        for k in expired:
+            del _CACHE[k]
+        _CACHE[cache_key] = (now, data)
+        _CACHE.move_to_end(cache_key)
+        while len(_CACHE) > _CACHE_MAXSIZE:
+            _CACHE.popitem(last=False)
 
 
 def haversine_distance_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -197,18 +227,18 @@ out center body;"""
         }
         for endpoint in OVERPASS_ENDPOINTS:
             try:
-                resp = requests.post(
+                with requests.post(
                     endpoint,
                     data={"data": query},
                     headers=headers,
                     timeout=5,
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    elements = data.get("elements", [])
-                    return elements
-                else:
-                    logger.debug(f"Overpass endpoint {endpoint} returned status {resp.status_code}")
+                ) as resp:
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        elements = data.get("elements", [])
+                        return elements
+                    else:
+                        logger.debug(f"Overpass endpoint {endpoint} returned status {resp.status_code}")
             except Exception as e:
                 logger.debug(f"Overpass endpoint {endpoint} failed: {e}")
                 continue
@@ -226,22 +256,21 @@ out center body;"""
         Returns dictionary with keys: 'medical', 'police', 'fire', sorted by distance ascending.
         If limit_per_category is None, returns ALL facilities found within radius_m.
         """
-        # 1. Check in-memory TTL cache
+        # 1. Check in-memory bounded LRU + TTL cache
         cache_key = (round(lat, 3), round(lng, 3), radius_m)
         now = time.time()
-        if cache_key in _CACHE:
-            cached_time, cached_data = _CACHE[cache_key]
-            if now - cached_time < _CACHE_TTL_SECONDS:
-                # Return freshly sliced results according to limit
-                if limit_per_category is not None and limit_per_category > 0:
-                    return {
-                        cat: items[:limit_per_category]
-                        for cat, items in cached_data.items()
-                    }
+        cached_data = _cache_get(cache_key, now)
+        if cached_data is not None:
+            # Return freshly sliced results according to limit
+            if limit_per_category is not None and limit_per_category > 0:
                 return {
-                    cat: list(items)
+                    cat: items[:limit_per_category]
                     for cat, items in cached_data.items()
                 }
+            return {
+                cat: list(items)
+                for cat, items in cached_data.items()
+            }
 
         # 2. Build and execute query
         query = self._build_overpass_query(lat, lng, radius_m)
@@ -369,8 +398,8 @@ out center body;"""
             "fire": fire_list,
         }
 
-        # Cache full results
-        _CACHE[cache_key] = (now, full_results)
+        # Cache full results with bounded LRU + TTL eviction
+        _cache_set(cache_key, now, full_results)
 
         if limit_per_category is not None and limit_per_category > 0:
             return {

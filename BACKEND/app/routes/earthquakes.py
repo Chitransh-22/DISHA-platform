@@ -13,6 +13,7 @@ load_dotenv()
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, status
 
+from app.services.distributed_lock import DistributedLock
 from app.services.earthquake_service import (
     query_earthquakes,
     get_latest_earthquakes,
@@ -106,6 +107,20 @@ async def earthquake_stats():
     return get_earthquake_statistics()
 
 
+def _run_earthquakes_locked():
+    """Executes earthquake sync under DistributedLock to avoid overlapping runs."""
+    lock = DistributedLock("lock_earthquakes", lease_seconds=1800)
+    if not lock.acquire():
+        return {
+            "status": "skipped_locked",
+            "message": "Earthquake ingestion is already running",
+        }
+    try:
+        return sync_earthquakes_pipeline()
+    finally:
+        lock.release()
+
+
 @router.post("/fetch", summary="Trigger real-time NCS RISEQ earthquake fetching in background")
 @router.post("/sync", summary="Trigger manual NCS RISEQ pipeline synchronization")
 async def fetch_earthquakes_route(
@@ -120,13 +135,13 @@ async def fetch_earthquakes_route(
     Identical in behavior and convention to POST /api/news/fetch.
     """
     if background:
-        background_tasks.add_task(sync_earthquakes_pipeline)
+        background_tasks.add_task(_run_earthquakes_locked)
         return {
             "status": "started",
             "message": "NCS RISEQ earthquake fetching started in background",
         }
     else:
-        summary = sync_earthquakes_pipeline()
+        summary = _run_earthquakes_locked()
         return summary
 
 

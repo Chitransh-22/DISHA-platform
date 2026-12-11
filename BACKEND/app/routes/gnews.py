@@ -18,6 +18,7 @@ from bson import ObjectId
 from fastapi import APIRouter, BackgroundTasks, Query, HTTPException, status
 
 from app.database.mongodb import db
+from app.services.distributed_lock import DistributedLock
 from app.services.fetch_gnews import fetch_gnews
 from app.services.events_service import (
     normalize_event_time,
@@ -308,6 +309,17 @@ def get_recent_news(
     }
 
 
+def _run_gnews_locked() -> Dict[str, Any]:
+    """Executes fetch_gnews under a distributed lock to prevent overlapping runs."""
+    lock = DistributedLock("lock_gnews", lease_seconds=3600)
+    if not lock.acquire():
+        return {"status": "skipped_locked", "message": "GNews ingestion is already running"}
+    try:
+        return fetch_gnews()
+    finally:
+        lock.release()
+
+
 @router.post("/fetch")
 async def fetch_news_route(
     background_tasks: BackgroundTasks
@@ -315,7 +327,7 @@ async def fetch_news_route(
     """
     Trigger the real-time Google News fetching and AI classification pipeline in background.
     """
-    background_tasks.add_task(fetch_gnews)
+    background_tasks.add_task(_run_gnews_locked)
     return {
         "status": "started",
         "message": "News fetching and disaster classification started in background"
