@@ -19,6 +19,7 @@ load_dotenv()
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, status
 
+from app.services.distributed_lock import DistributedLock
 from app.services.sachet_service import (
     query_sachet_alerts,
     get_latest_sachet_alerts,
@@ -31,6 +32,21 @@ router = APIRouter(
     prefix="/api/sachet",
     tags=["NDMA SACHET Alerts"],
 )
+
+
+def _run_sachet_locked(force_refresh: bool = False):
+    """Executes SACHET sync under DistributedLock to avoid overlapping runs."""
+    lock = DistributedLock("lock_sachet", lease_seconds=1800)
+    if not lock.acquire():
+        return {
+            "source": "NDMA_SACHET",
+            "status": "skipped_locked",
+            "message": "NDMA SACHET ingestion is already running",
+        }
+    try:
+        return sync_sachet_pipeline(force_refresh=force_refresh)
+    finally:
+        lock.release()
 
 
 @router.post("/fetch", summary="Trigger NDMA SACHET CAP RSS fetching on-demand")
@@ -52,14 +68,14 @@ async def fetch_sachet_route(
     NO background schedulers or startup execution.
     """
     if background:
-        background_tasks.add_task(sync_sachet_pipeline, force_refresh=force_refresh)
+        background_tasks.add_task(_run_sachet_locked, force_refresh=force_refresh)
         return {
             "source": "NDMA_SACHET",
             "status": "started",
             "message": "NDMA SACHET CAP RSS alert fetching started in background",
         }
     else:
-        summary = sync_sachet_pipeline(force_refresh=force_refresh)
+        summary = _run_sachet_locked(force_refresh=force_refresh)
         return summary
 
 

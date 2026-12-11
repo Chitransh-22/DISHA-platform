@@ -209,47 +209,46 @@ def call_gemini_api(payload: Dict[str, Any], max_retries: int = 3) -> Optional[s
         backoff_sec = (2.0 ** attempt) + jitter
 
         try:
-            response = requests.post(url, headers=headers, json=request_body, timeout=timeouts)
+            with requests.post(url, headers=headers, json=request_body, timeout=timeouts) as response:
+                if response.status_code == 200:
+                    try:
+                        data = response.json()
+                    except Exception as json_err:
+                        print(f"[GEMINI INVALID RESPONSE] Failed to parse HTTP 200 JSON on attempt {attempt}/{max_retries}: {json_err}")
+                        return None
 
-            if response.status_code == 200:
-                try:
-                    data = response.json()
-                except Exception as json_err:
-                    print(f"[GEMINI INVALID RESPONSE] Failed to parse HTTP 200 JSON on attempt {attempt}/{max_retries}: {json_err}")
-                    return None
+                    candidates = data.get("candidates", [])
+                    if not candidates:
+                        print(f"[GEMINI INVALID RESPONSE] Response HTTP 200 but 'candidates' is empty: {data}")
+                        return None
 
-                candidates = data.get("candidates", [])
-                if not candidates:
-                    print(f"[GEMINI INVALID RESPONSE] Response HTTP 200 but 'candidates' is empty: {data}")
-                    return None
+                    parts = candidates[0].get("content", {}).get("parts", [])
+                    raw_text = "".join(part.get("text", "") for part in parts).strip()
+                    if not raw_text:
+                        print(f"[GEMINI INVALID RESPONSE] Empty text returned in candidate parts on attempt {attempt}/{max_retries}.")
+                        return None
 
-                parts = candidates[0].get("content", {}).get("parts", [])
-                raw_text = "".join(part.get("text", "") for part in parts).strip()
-                if not raw_text:
-                    print(f"[GEMINI INVALID RESPONSE] Empty text returned in candidate parts on attempt {attempt}/{max_retries}.")
-                    return None
+                    return raw_text
 
-                return raw_text
+                if response.status_code == 503:
+                    print(f"[GEMINI HTTP 503] [{active_model}] Attempt {attempt}/{max_retries}: Service Unavailable (Overloaded). Backing off {backoff_sec:.2f}s...")
+                    time.sleep(backoff_sec)
+                    continue
 
-            if response.status_code == 503:
-                print(f"[GEMINI HTTP 503] [{active_model}] Attempt {attempt}/{max_retries}: Service Unavailable (Overloaded). Backing off {backoff_sec:.2f}s...")
-                time.sleep(backoff_sec)
-                continue
+                if response.status_code == 429:
+                    quota_manager.record_failure(429, response.text)
+                    rate_backoff = max(3.0, (1.5 ** attempt) + random.uniform(0.5, 2.0))
+                    print(f"[GEMINI RATE LIMIT] [{active_model}] Attempt {attempt}/{max_retries}: Rate limit/quota reached. Trying fallback model after {rate_backoff:.2f}s...")
+                    time.sleep(rate_backoff)
+                    continue
 
-            if response.status_code == 429:
-                quota_manager.record_failure(429, response.text)
-                rate_backoff = max(3.0, (1.5 ** attempt) + random.uniform(0.5, 2.0))
-                print(f"[GEMINI RATE LIMIT] [{active_model}] Attempt {attempt}/{max_retries}: Rate limit/quota reached. Trying fallback model after {rate_backoff:.2f}s...")
-                time.sleep(rate_backoff)
-                continue
+                if response.status_code in (500, 502, 504):
+                    print(f"[GEMINI HTTP {response.status_code}] [{active_model}] Attempt {attempt}/{max_retries}: Server error. Backing off {backoff_sec:.2f}s...")
+                    time.sleep(backoff_sec)
+                    continue
 
-            if response.status_code in (500, 502, 504):
-                print(f"[GEMINI HTTP {response.status_code}] [{active_model}] Attempt {attempt}/{max_retries}: Server error. Backing off {backoff_sec:.2f}s...")
-                time.sleep(backoff_sec)
-                continue
-
-            print(f"[GEMINI INVALID RESPONSE] [{active_model}] HTTP {response.status_code}: {response.text[:250]}")
-            return None
+                print(f"[GEMINI INVALID RESPONSE] [{active_model}] HTTP {response.status_code}: {response.text[:250]}")
+                return None
 
         except (requests.exceptions.ConnectTimeout, requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError, requests.exceptions.RequestException, TimeoutError) as net_err:
             print(f"[GEMINI NETWORK ERROR] [{active_model}] Attempt {attempt}/{max_retries}: {type(net_err).__name__} - {net_err}. Backing off {backoff_sec:.2f}s...")

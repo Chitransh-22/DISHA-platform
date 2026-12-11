@@ -27,6 +27,7 @@ from pymongo.collection import Collection
 from pymongo import UpdateOne
 from pymongo.errors import PyMongoError
 
+from app.core.config import settings
 from app.database.mongodb import db
 from app.sources.sachet import (
     scrape_sachet_alerts,
@@ -424,13 +425,14 @@ def sync_sachet_pipeline(
             "last_run_metrics": summary,
         }
 
-        # Auto-refresh map UI if available
-        try:
-            from tests.generate_temp_map_ui import generate_map
-            generate_map(open_browser=False)
-            logger.info("[DISHA MAP] Synchronized latest SACHET alerts to map UI.")
-        except Exception:
-            pass
+        # Auto-refresh dev map UI only when explicitly enabled
+        if settings.ENABLE_DEV_MAP_HTML:
+            try:
+                from tests.generate_temp_map_ui import generate_map
+                generate_map(open_browser=False)
+                logger.info("[DISHA MAP] Synchronized latest SACHET alerts to map UI.")
+            except Exception:
+                pass
 
         return summary
 

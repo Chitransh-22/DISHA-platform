@@ -15,6 +15,8 @@ import os
 import time
 import hashlib
 import logging
+import threading
+from collections import OrderedDict
 from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, Optional, Tuple, List
 
@@ -66,15 +68,25 @@ class GeminiQuotaManager:
         self.circuit_breaker_open = False
         self.circuit_breaker_reset_at: Optional[datetime] = None
         self.consecutive_429_count = 0
-        self._fingerprint_cache: Dict[str, Any] = {}
+        self._fingerprint_cache: "OrderedDict[str, Any]" = OrderedDict()
+        self._fingerprint_cache_lock = threading.Lock()
+        self._fingerprint_cache_maxsize = 1024
 
     def get_cached_classification(self, fingerprint: str) -> Optional[Dict[str, Any]]:
         """Returns cached classification for an article fingerprint if present."""
-        return self._fingerprint_cache.get(fingerprint)
+        with self._fingerprint_cache_lock:
+            if fingerprint in self._fingerprint_cache:
+                self._fingerprint_cache.move_to_end(fingerprint)
+                return self._fingerprint_cache[fingerprint]
+            return None
 
     def set_cached_classification(self, fingerprint: str, classification: Dict[str, Any]):
         """Caches classification for an article fingerprint to prevent redundant inference."""
-        self._fingerprint_cache[fingerprint] = classification
+        with self._fingerprint_cache_lock:
+            self._fingerprint_cache[fingerprint] = classification
+            self._fingerprint_cache.move_to_end(fingerprint)
+            while len(self._fingerprint_cache) > self._fingerprint_cache_maxsize:
+                self._fingerprint_cache.popitem(last=False)
 
     def record_circuit_breaker_trip(self, cooldown_seconds: int = 900):
         """Manually trip circuit breaker with specified cooldown duration."""

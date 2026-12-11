@@ -363,7 +363,11 @@ def local_filter(article: dict, now_utc: Optional[datetime] = None) -> dict:
     }
 
 
-def google_news(query: str, max_results: Optional[int] = None) -> List[Dict[str, Any]]:
+def google_news(
+    query: str,
+    max_results: Optional[int] = None,
+    session: Optional[requests.Session] = None,
+) -> List[Dict[str, Any]]:
     """
     Fetches articles from Google News RSS for a specified query.
     Prioritizes the newest articles and limits output per query.
@@ -387,9 +391,16 @@ def google_news(query: str, max_results: Optional[int] = None) -> List[Dict[str,
     }
 
     try:
-        resp = requests.get(url, headers=headers, timeout=15)
-        resp.raise_for_status()
-        feed = feedparser.parse(resp.content)
+        if session is not None:
+            with session.get(url, headers=headers, timeout=15) as resp:
+                resp.raise_for_status()
+                raw_content = resp.content
+        else:
+            with requests.Session() as tmp_session:
+                with tmp_session.get(url, headers=headers, timeout=15) as resp:
+                    resp.raise_for_status()
+                    raw_content = resp.content
+        feed = feedparser.parse(raw_content)
 
         entries = getattr(feed, "entries", [])
         if not entries:
@@ -534,11 +545,12 @@ def fetch_gnews() -> dict:
     # --------------------------------------------------------
     # 1. RAW INGESTION FROM GOOGLE NEWS
     # --------------------------------------------------------
-    for query in NEWS_QUERIES:
-        print(f"[NEWS] Fetching query: {query}")
-        articles = google_news(query)
-        print(f"[NEWS] Found: {len(articles)}")
-        all_articles.extend(articles)
+    with requests.Session() as gnews_session:
+        for query in NEWS_QUERIES:
+            print(f"[NEWS] Fetching query: {query}")
+            articles = google_news(query, session=gnews_session)
+            print(f"[NEWS] Found: {len(articles)}")
+            all_articles.extend(articles)
 
     total_raw = len(all_articles)
     print(f"[NEWS] Total raw articles fetched: {total_raw}")
@@ -556,15 +568,19 @@ def fetch_gnews() -> dict:
 
     duplicates_count = total_raw - len(unique_articles)
     print(f"[DEDUP] Unique articles: {len(unique_articles)} (Duplicates: {duplicates_count})")
+    del all_articles
 
     # --------------------------------------------------------
     # 3. BULK DATABASE CHECK FOR EXISTING ARTICLES
     # --------------------------------------------------------
     all_unique_ids = list(unique_articles.keys())
     existing_ids = get_existing_article_ids(all_unique_ids)
-    print(f"[DB] Previously finalized articles: {len(existing_ids)}")
+    existing_ids_count = len(existing_ids)
+    print(f"[DB] Previously finalized articles: {existing_ids_count}")
 
     new_articles = [a for a_id, a in unique_articles.items() if a_id not in existing_ids]
+    new_articles_count = len(new_articles)
+    del unique_articles, all_unique_ids, existing_ids
 
     # --------------------------------------------------------
     # 4. HARD LOCAL FILTERING (HIGH RECALL)
@@ -598,6 +614,7 @@ def fetch_gnews() -> dict:
             )
 
     print(f"[FILTER] Passed Local Filter: {len(passed_local_filter)} (Rejected: {local_rejected_count})")
+    del new_articles
 
     # --------------------------------------------------------
     # 5. QUALITY SCORING & INCIDENT EVIDENCE RANKING
@@ -657,6 +674,7 @@ def fetch_gnews() -> dict:
             )
 
     print(f"[SCORE] High-Quality New Candidates: {len(quality_candidates)} (Rejected: {quality_rejected_count})")
+    del passed_local_filter
 
     # --------------------------------------------------------
     # 6. PENDING AI QUEUE RECOVERY & PRIORITY RANKING
@@ -685,6 +703,7 @@ def fetch_gnews() -> dict:
     gemini_candidates = pre_cluster_candidates(combined_candidates)
     pre_clusters_count = len(gemini_candidates)
     print(f"[CLUSTER] Clustered Candidates for AI Verification: {pre_clusters_count}")
+    del quality_candidates, pending_ai_items, all_ai_candidates_dict, combined_candidates
 
     # --------------------------------------------------------
     # 8. QUOTA-AWARE GEMINI BATCH CLASSIFICATION & VALIDATION
@@ -1033,8 +1052,8 @@ def fetch_gnews() -> dict:
     print("=" * 75)
     print(f"Raw articles fetched:       {total_raw}")
     print(f"URL/Hash duplicates:        {duplicates_count}")
-    print(f"Already finalized:          {len(existing_ids)}")
-    print(f"New articles to process:    {len(new_articles)}")
+    print(f"Already finalized:          {existing_ids_count}")
+    print(f"New articles to process:    {new_articles_count}")
     print(f"Local filter rejected:      {local_rejected_count}")
     print(f"Quality filter rejected:    {quality_rejected_count}")
     print(f"  - Old news rejected:      {old_news_rejected}")
@@ -1054,20 +1073,21 @@ def fetch_gnews() -> dict:
     print(f"Duration:                   {duration:.2f}s")
     print("=" * 75 + "\n")
 
-    # Auto-refresh map UI if available
-    try:
-        from tests.generate_temp_map_ui import generate_map
-        generate_map(open_browser=False)
-        print("[DISHA MAP] Synchronized latest events to map UI.\n")
-    except Exception:
-        pass
+    # Auto-refresh dev map UI only when explicitly enabled
+    if settings.ENABLE_DEV_MAP_HTML:
+        try:
+            from tests.generate_temp_map_ui import generate_map
+            generate_map(open_browser=False)
+            print("[DISHA MAP] Synchronized latest events to map UI.\n")
+        except Exception:
+            pass
 
     return {
         "status": "success",
         "articles_fetched": total_raw,
-        "new_articles": len(new_articles),
+        "new_articles": new_articles_count,
         "duplicates": duplicates_count,
-        "already_finalized": len(existing_ids),
+        "already_finalized": existing_ids_count,
         "local_rejected": local_rejected_count,
         "quality_rejected": quality_rejected_count,
         "old_news_rejected": old_news_rejected,

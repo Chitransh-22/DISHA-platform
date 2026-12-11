@@ -33,10 +33,18 @@ def get_async_client() -> AsyncIOMotorClient:
         current_loop = None
 
     if _async_client is None or _async_client_loop != current_loop or (current_loop and current_loop.is_closed()):
+        if _async_client is not None:
+            try:
+                _async_client.close()
+            except Exception:
+                pass
         _async_client = AsyncIOMotorClient(
             settings.MONGO_URI,
             serverSelectionTimeoutMS=5000,
             readPreference="secondaryPreferred",
+            maxPoolSize=10,
+            minPoolSize=0,
+            maxIdleTimeMS=60000,
         )
         _async_client_loop = current_loop
     return _async_client
@@ -55,6 +63,9 @@ def get_sync_client() -> MongoClient:
             settings.MONGO_URI,
             serverSelectionTimeoutMS=5000,
             readPreference="secondaryPreferred",
+            maxPoolSize=10,
+            minPoolSize=0,
+            maxIdleTimeMS=60000,
         )
     return _sync_client
 

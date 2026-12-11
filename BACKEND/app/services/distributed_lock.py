@@ -14,6 +14,7 @@ from datetime import datetime, timezone, timedelta
 from typing import Optional, Tuple, Any, Dict
 
 from pymongo.collection import Collection
+from pymongo.errors import DuplicateKeyError
 from app.database.mongodb import db
 
 logger = logging.getLogger("disha.distributed_lock")
@@ -98,47 +99,55 @@ class DistributedLock:
                     self.acquired = False
                     return False
 
-            # Atomically claim the lock
-            res = col.find_one_and_update(
-                {
+            # Atomically claim or upsert the lock
+            update_doc = {
+                "$set": {
                     "lock_name": self.lock_name,
-                    "$or": [
-                        {"expires_at": {"$lt": now_utc}},
-                        {"owner_id": self.owner_id},
-                        {"is_locked": False},
-                    ],
-                },
-                {
-                    "$set": {
-                        "lock_name": self.lock_name,
-                        "is_locked": True,
-                        "owner_id": self.owner_id,
-                        "acquired_at": now_utc,
-                        "expires_at": expires_at,
-                        "lease_seconds": self.lease_seconds,
-                        "updated_at": now_utc,
-                    }
-                },
-                return_document=True,
-            )
+                    "is_locked": True,
+                    "owner_id": self.owner_id,
+                    "acquired_at": now_utc,
+                    "expires_at": expires_at,
+                    "lease_seconds": self.lease_seconds,
+                    "updated_at": now_utc,
+                }
+            }
+            filter_doc = {
+                "lock_name": self.lock_name,
+                "$or": [
+                    {"expires_at": {"$lt": now_utc}},
+                    {"owner_id": self.owner_id},
+                    {"is_locked": False},
+                ],
+            }
+
+            try:
+                res = col.find_one_and_update(
+                    filter_doc,
+                    update_doc,
+                    upsert=True,
+                    return_document=True,
+                )
+            except DuplicateKeyError:
+                # Another worker inserted or holds the lock
+                self.acquired = False
+                return False
+            except TypeError:
+                # Fallback for simplified mock collections that do not accept upsert=True
+                res = col.find_one_and_update(
+                    filter_doc,
+                    update_doc,
+                    return_document=True,
+                )
 
             if res:
                 self.acquired = True
-                logger.debug(f"[DistributedLock] Acquired existing lock '{self.lock_name}' by {self.owner_id}")
+                logger.debug(f"[DistributedLock] Acquired lock '{self.lock_name}' by {self.owner_id}")
                 return True
 
-            # If document did not exist, insert atomically
+            # Fallback insert for simplified mock collections when doc did not exist
             if not existing:
                 try:
-                    col.insert_one({
-                        "lock_name": self.lock_name,
-                        "is_locked": True,
-                        "owner_id": self.owner_id,
-                        "acquired_at": now_utc,
-                        "expires_at": expires_at,
-                        "lease_seconds": self.lease_seconds,
-                        "updated_at": now_utc,
-                    })
+                    col.insert_one(update_doc["$set"])
                     self.acquired = True
                     logger.debug(f"[DistributedLock] Created & acquired new lock '{self.lock_name}' by {self.owner_id}")
                     return True

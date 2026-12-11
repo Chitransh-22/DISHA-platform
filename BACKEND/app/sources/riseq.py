@@ -498,24 +498,34 @@ class RISEQScraper:
                     timeout=self.timeout,
                     verify=self.verify_ssl,
                 )
-
-                if resp.status_code == 200 and "eqdatalist" in resp.text:
-                    logger.info(f"[RISEQ] Fetch succeeded (POST, status 200, {len(resp.text)} bytes)")
-                    return True, resp.text, None
+                try:
+                    if resp.status_code == 200 and "eqdatalist" in resp.text:
+                        logger.info(f"[RISEQ] Fetch succeeded (POST, status 200, {len(resp.text)} bytes)")
+                        return True, resp.text, None
+                    post_status = resp.status_code
+                finally:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
 
                 # If POST returned 200 but didn't have eqdatalist or returned error code, try GET
-                logger.warning(f"[RISEQ] POST returned status {resp.status_code}, falling back to GET")
+                logger.warning(f"[RISEQ] POST returned status {post_status}, falling back to GET")
                 get_resp = self.session.get(
                     self.base_url,
                     timeout=self.timeout,
                     verify=self.verify_ssl,
                 )
-
-                if get_resp.status_code == 200:
-                    logger.info(f"[RISEQ] Fetch succeeded (GET fallback, status 200, {len(get_resp.text)} bytes)")
-                    return True, get_resp.text, None
-
-                last_error = f"HTTP status {get_resp.status_code}"
+                try:
+                    if get_resp.status_code == 200:
+                        logger.info(f"[RISEQ] Fetch succeeded (GET fallback, status 200, {len(get_resp.text)} bytes)")
+                        return True, get_resp.text, None
+                    last_error = f"HTTP status {get_resp.status_code}"
+                finally:
+                    try:
+                        get_resp.close()
+                    except Exception:
+                        pass
 
             except (requests.Timeout, requests.ConnectionError) as net_err:
                 last_error = f"Network error: {net_err}"
@@ -574,6 +584,13 @@ class RISEQScraper:
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
 
+    def close(self) -> None:
+        """Closes underlying HTTP session sockets."""
+        try:
+            self.session.close()
+        except Exception:
+            pass
+
 
 def scrape_riseq_earthquakes(
     timeout: int = RISEQ_TIMEOUT,
@@ -583,4 +600,7 @@ def scrape_riseq_earthquakes(
 ) -> Dict[str, Any]:
     """Helper function to execute a RISEQ scrape with default scraper configuration."""
     scraper = RISEQScraper(timeout=timeout)
-    return scraper.scrape(days=days, max_retries=max_retries, reference_now=reference_now)
+    try:
+        return scraper.scrape(days=days, max_retries=max_retries, reference_now=reference_now)
+    finally:
+        scraper.close()

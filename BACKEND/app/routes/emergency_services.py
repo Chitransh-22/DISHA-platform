@@ -39,7 +39,7 @@ router = APIRouter(
     "/api/nearby-services/nearby",
     summary="Retrieve nearby emergency services for given incident coordinates (alias)",
 )
-async def get_nearby_services_endpoint(
+def get_nearby_services_endpoint(
     lat: Optional[float] = Query(
         None,
         ge=-90.0,

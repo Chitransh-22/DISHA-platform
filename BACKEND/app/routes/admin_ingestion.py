@@ -22,6 +22,10 @@ from app.database.mongodb import db
 from app.dependencies.auth import get_optional_user
 from app.services.distributed_lock import force_release_lock, check_lock_status
 from app.services.gemini_quota_manager import quota_manager
+from app.services.emergency_service import _CACHE as _EMERGENCY_CACHE
+from app.services.geo_filter_service import _GEOCODE_CACHE
+from app.dependencies.rate_limiter import rate_limiter
+from app.utils.memory_monitor import get_process_memory_snapshot
 from app.services.ingestion_scheduler import (
     scheduler,
     run_gnews_ingestion,
@@ -88,6 +92,13 @@ async def get_ingestion_status(
     return {
         "status": "success",
         "ingestion": scheduler.get_status(),
+        "memory": get_process_memory_snapshot(),
+        "cache_sizes": {
+            "emergency_services": len(_EMERGENCY_CACHE),
+            "geocode": len(_GEOCODE_CACHE),
+            "rate_limiter": len(rate_limiter._records),
+            "gemini_fingerprint": len(quota_manager._fingerprint_cache),
+        },
     }
 
 

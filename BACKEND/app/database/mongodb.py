@@ -27,6 +27,9 @@ client = MongoClient(
     MONGO_URI,
     serverSelectionTimeoutMS=5000,
     readPreference="secondaryPreferred",
+    maxPoolSize=10,
+    minPoolSize=0,
+    maxIdleTimeMS=60000,
 )
 
 
@@ -114,8 +117,15 @@ try:
     client.admin.command("ping")
     print("[MongoDB] Connected to MongoDB Atlas")
     db = client[MONGO_DB]
-    init_db_indexes(db)
 
 except ConnectionFailure as e:
     print(f"[MongoDB] Connection failed: {e}")
     db = client[MONGO_DB]
+
+
+def close_sync_client():
+    """Closes the module-level PyMongo client gracefully on shutdown."""
+    try:
+        client.close()
+    except Exception:
+        pass

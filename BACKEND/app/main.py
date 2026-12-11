@@ -77,10 +77,11 @@ async def lifespan(app: FastAPI):
 
     logger.info("Shutting down DISHA Backend API...")
     try:
-        scheduler.stop()
+        await scheduler.astop()
     except Exception:
         pass
     await close_db_connections()
+    sync_mongodb.close_sync_client()
 
 
 app = FastAPI(

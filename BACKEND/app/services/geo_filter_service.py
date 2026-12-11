@@ -12,6 +12,8 @@ Provides:
 
 import math
 import re
+import threading
+from collections import OrderedDict
 from typing import Dict, List, Any, Optional, Tuple, Set
 
 # ============================================================================
@@ -845,7 +847,19 @@ def evaluate_event_geographic_match(
 # 6. GEOCODING CACHE & RESOLUTION
 # ============================================================================
 
-_GEOCODE_CACHE: Dict[str, Tuple[Optional[float], Optional[float], str]] = {}
+_GEOCODE_CACHE: "OrderedDict[str, Tuple[Optional[float], Optional[float], str]]" = OrderedDict()
+_GEOCODE_CACHE_LOCK = threading.Lock()
+_GEOCODE_CACHE_MAXSIZE = 2048
+
+
+def _set_geocode_cache(key: str, val: Tuple[Optional[float], Optional[float], str]) -> Tuple[Optional[float], Optional[float], str]:
+    with _GEOCODE_CACHE_LOCK:
+        _GEOCODE_CACHE[key] = val
+        _GEOCODE_CACHE.move_to_end(key)
+        while len(_GEOCODE_CACHE) > _GEOCODE_CACHE_MAXSIZE:
+            _GEOCODE_CACHE.popitem(last=False)
+    return val
+
 
 def geocode_with_cache(
     country: str = "India",
@@ -859,30 +873,26 @@ def geocode_with_cache(
     Never Assigns India Centroid to unknown locations.
     """
     cache_key = f"{country or ''}_{state or ''}_{district or ''}_{city or ''}".strip().lower()
-    if cache_key in _GEOCODE_CACHE:
-        return _GEOCODE_CACHE[cache_key]
+    with _GEOCODE_CACHE_LOCK:
+        if cache_key in _GEOCODE_CACHE:
+            _GEOCODE_CACHE.move_to_end(cache_key)
+            return _GEOCODE_CACHE[cache_key]
 
     # 1. District or city lookup
     target_place = (city or district or "").strip().lower()
     if target_place and target_place in DISTRICT_REGISTRY:
         cent = DISTRICT_REGISTRY[target_place]["centroid"]
-        res = (cent[0], cent[1], "district" if not city else "city")
-        _GEOCODE_CACHE[cache_key] = res
-        return res
+        return _set_geocode_cache(cache_key, (cent[0], cent[1], "district" if not city else "city"))
 
     # 2. State lookup
     if state:
         st_norm = normalize_state_name(state)
         if st_norm and st_norm in STATE_REGISTRY:
             cent = STATE_REGISTRY[st_norm]["centroid"]
-            res = (cent[0], cent[1], "state")
-            _GEOCODE_CACHE[cache_key] = res
-            return res
+            return _set_geocode_cache(cache_key, (cent[0], cent[1], "state"))
 
     # 3. Country only / unresolved -> Do NOT assign fake coordinates
-    res = (None, None, "unresolved")
-    _GEOCODE_CACHE[cache_key] = res
-    return res
+    return _set_geocode_cache(cache_key, (None, None, "unresolved"))
 
 
 def get_all_states() -> List[str]:
