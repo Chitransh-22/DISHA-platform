@@ -24,6 +24,7 @@ from app.services import geo_filter_service
 from app.services import events_service
 from app.services import ingestion_scheduler
 from app.dependencies.rate_limiter import SlidingWindowRateLimiter
+from app.sources.sachet import SACHETSource, scrape_sachet_alerts
 from app.utils.memory_monitor import get_process_memory_snapshot, track_pipeline_memory
 
 
@@ -175,3 +176,43 @@ def test_memory_monitor_snapshot_and_context():
     assert ctx["telemetry"]["pipeline_name"] == "test_pipe"
     assert ctx["telemetry"]["records_processed"] == 7
     assert ctx["telemetry"]["rss_peak_mb"] >= ctx["telemetry"]["rss_before_mb"]
+
+
+def test_sachet_html_feed_fallback_parses_items():
+    from datetime import datetime, timezone
+
+    sample_html = b"""<html><head><META http-equiv="Content-Type" content="text/html; charset=UTF-8"></head>
+    <body><div class="Snippet"><dl>
+      <dd><a href="https://sachet.ndma.gov.in/cap_public_website/FetchXMLFile?identifier=1796969838619024">Dense Fog likely over Haryana</a></dd>
+      <dt><br><span class="comments">Fri, 11 Dec 2026 06:50:48 GMT</span></dt>
+      <dd><a href="https://sachet.ndma.gov.in/cap_public_website/FetchXMLFile?identifier=1796969834811036">Heavy Rain likely over Assam</a></dd>
+      <dt><br><span class="comments">Fri, 11 Dec 2026 06:20:13 GMT</span></dt>
+    </dl></div></body></html>"""
+
+    src = SACHETSource()
+    try:
+        ref_now = datetime(2026, 12, 11, 8, 0, 0, tzinfo=timezone.utc)
+        records, total_items, within_30d = src.parse_feed_and_normalize(
+            sample_html,
+            reference_now=ref_now,
+            fetch_underlying_cap=False,
+        )
+    finally:
+        src.close()
+
+    assert total_items == 2
+    assert within_30d == 2
+    assert len(records) == 2
+    assert records[0]["guid"] == "1796969838619024"
+    assert records[1]["disaster_type"] == "heavy_rain"
+
+
+def test_sachet_unparseable_feed_returns_error():
+    with patch.object(
+        SACHETSource,
+        "fetch_rss",
+        return_value=("success", b"not xml and not sachet html", None, None, None),
+    ):
+        res = scrape_sachet_alerts()
+    assert res["status"] == "error"
+    assert res["events"] == []

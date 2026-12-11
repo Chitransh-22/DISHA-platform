@@ -21,8 +21,10 @@ from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict, Any, Optional, Tuple, Set
+from urllib.parse import parse_qs, urljoin, urlparse
 import xml.etree.ElementTree as ET
 
+from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
 # Ensure backend root in sys.path
@@ -509,33 +511,113 @@ class SACHETSource:
             logger.debug(f"[SACHET] Sub-fetch failed for {link_url}: {e}")
         return {}
 
-    def parse_feed_and_normalize(
+    def _parse_html_feed_items(self, html_bytes: bytes) -> List[Dict[str, Any]]:
+        """
+        Fallback parser for when NDMA SACHET serves an HTML-rendered feed page
+        (<dl><dd><a href="...FetchXMLFile?identifier=...">...</a></dd><dt>...</dt></dl>)
+        instead of raw RSS XML.
+        """
+        if not html_bytes:
+            return []
+        try:
+            soup = BeautifulSoup(html_bytes, "html.parser")
+        except Exception as exc:
+            logger.warning(f"[SACHET] HTML fallback BeautifulSoup error: {exc}")
+            return []
+
+        parsed_items: List[Dict[str, Any]] = []
+        for dd in soup.find_all("dd"):
+            anchor = dd.find("a", href=True)
+            if not anchor:
+                continue
+
+            raw_href = (anchor.get("href") or "").strip()
+            link = urljoin(self.rss_url, raw_href) if raw_href else ""
+            if not link:
+                continue
+
+            title = anchor.get_text(" ", strip=True)
+            qs = parse_qs(urlparse(link).query)
+            guid = (qs.get("identifier") or [None])[0] or link
+
+            pub_date_str = ""
+            dt_tag = dd.find_next_sibling("dt")
+            if dt_tag is not None:
+                comment_span = dt_tag.find("span", class_="comments")
+                pub_date_str = (comment_span or dt_tag).get_text(" ", strip=True)
+
+            pub_dt = parse_sachet_timestamp(pub_date_str)
+            parsed_items.append({
+                "idx": len(parsed_items),
+                "title": title,
+                "description": title,
+                "category": "Met",
+                "link": link,
+                "author": "",
+                "guid": guid,
+                "pub_date_str": pub_date_str,
+                "pub_dt": pub_dt,
+            })
+
+        return parsed_items
+
+    def _extract_feed_items(self, rss_bytes: bytes) -> Tuple[List[Dict[str, Any]], bool]:
+        """
+        Extracts feed items from RSS XML, falling back to SACHET HTML feed parsing
+        when NDMA serves text/html instead of RSS XML.
+        Returns: (parsed_rss_items, parse_ok)
+        """
+        root = safe_parse_xml(rss_bytes)
+        if root is not None:
+            channel = None
+            for child in root:
+                if strip_ns(child.tag).lower() == "channel":
+                    channel = child
+                    break
+
+            if channel is None:
+                logger.warning("[SACHET] No <channel> element found in RSS XML.")
+                return [], False
+
+            items = find_all_children(channel, "item")
+            parsed_rss_items: List[Dict[str, Any]] = []
+            for idx, item in enumerate(items):
+                pub_date_str = find_child_text(item, "pubDate")
+                parsed_rss_items.append({
+                    "idx": idx,
+                    "title": find_child_text(item, "title"),
+                    "description": find_child_text(item, "description"),
+                    "category": find_child_text(item, "category") or "Met",
+                    "link": find_child_text(item, "link"),
+                    "author": find_child_text(item, "author"),
+                    "guid": find_child_text(item, "guid"),
+                    "pub_date_str": pub_date_str,
+                    "pub_dt": parse_sachet_timestamp(pub_date_str),
+                })
+            return parsed_rss_items, True
+
+        head_sample = (rss_bytes or b"")[:4096].lower()
+        if b"<html" in head_sample or b"<dd" in head_sample or b"fetchxmlfile" in head_sample:
+            html_items = self._parse_html_feed_items(rss_bytes)
+            if html_items:
+                logger.info(f"[SACHET] Parsed {len(html_items)} alert entries from HTML feed fallback.")
+                return html_items, True
+
+        logger.error("[SACHET] Could not parse feed as RSS XML or SACHET HTML.")
+        return [], False
+
+    def _parse_and_normalize_with_status(
         self,
         rss_bytes: bytes,
         reference_now: Optional[datetime] = None,
         filter_30_days: bool = True,
         fetch_underlying_cap: bool = True,
         known_unchanged_guids: Optional[Set[str]] = None,
-    ) -> Tuple[List[Dict[str, Any]], int, int]:
-        """
-        Parses the RSS feed XML, resolves CAP XML details concurrently, and normalizes
-        each item into the standardized DISHA disaster alert document schema.
-        Returns: (normalized_alerts, total_items_count, within_30_days_count)
-        """
-        root = safe_parse_xml(rss_bytes)
-        if root is None:
-            logger.error("[SACHET] Could not parse RSS XML structure.")
-            return [], 0, 0
-
-        channel = None
-        for child in root:
-            if strip_ns(child.tag).lower() == "channel":
-                channel = child
-                break
-
-        if channel is None:
-            logger.warning("[SACHET] No <channel> element found in RSS XML.")
-            return [], 0, 0
+    ) -> Tuple[List[Dict[str, Any]], int, int, bool]:
+        """Internal parser returning (normalized_alerts, total_items, within_30d, parse_ok)."""
+        parsed_rss_items, parse_ok = self._extract_feed_items(rss_bytes)
+        if not parse_ok:
+            return [], 0, 0, False
 
         now_utc = reference_now if reference_now is not None else datetime.now(timezone.utc)
         if now_utc.tzinfo is None:
@@ -544,38 +626,15 @@ class SACHETSource:
         cutoff_30d = now_utc - timedelta(days=30)
         future_buffer = now_utc + timedelta(hours=2)
 
-        items = find_all_children(channel, "item")
-        total_items = len(items)
+        total_items = len(parsed_rss_items)
         logger.info(f"[SACHET] RSS items found: {total_items}")
 
-        # Step 1: Pre-parse RSS items
-        parsed_rss_items: List[Dict[str, Any]] = []
+        # Step 1: Queue underlying CAP XML links (skipping known unchanged GUIDs)
         links_to_fetch: List[Tuple[int, str]] = []
-
-        for idx, item in enumerate(items):
-            title = find_child_text(item, "title")
-            description = find_child_text(item, "description")
-            category = find_child_text(item, "category") or "Met"
-            link = find_child_text(item, "link")
-            author = find_child_text(item, "author")
-            guid = find_child_text(item, "guid")
-            pub_date_str = find_child_text(item, "pubDate")
-
-            pub_dt = parse_sachet_timestamp(pub_date_str)
-
-            rss_item = {
-                "idx": idx,
-                "title": title,
-                "description": description,
-                "category": category,
-                "link": link,
-                "author": author,
-                "guid": guid,
-                "pub_date_str": pub_date_str,
-                "pub_dt": pub_dt,
-            }
-            parsed_rss_items.append(rss_item)
-
+        for rss_item in parsed_rss_items:
+            idx = rss_item["idx"]
+            link = rss_item["link"]
+            guid = rss_item["guid"]
             if fetch_underlying_cap and link:
                 if known_unchanged_guids and guid in known_unchanged_guids:
                     continue
@@ -765,7 +824,29 @@ class SACHETSource:
 
             normalized_records.append(event_doc)
 
-        return normalized_records, total_items, within_30d_count
+        return normalized_records, total_items, within_30d_count, True
+
+    def parse_feed_and_normalize(
+        self,
+        rss_bytes: bytes,
+        reference_now: Optional[datetime] = None,
+        filter_30_days: bool = True,
+        fetch_underlying_cap: bool = True,
+        known_unchanged_guids: Optional[Set[str]] = None,
+    ) -> Tuple[List[Dict[str, Any]], int, int]:
+        """
+        Parses the RSS feed (XML or HTML fallback), resolves CAP XML details concurrently,
+        and normalizes each item into the standardized DISHA disaster alert document schema.
+        Returns: (normalized_alerts, total_items_count, within_30_days_count)
+        """
+        records, total_items, within_30d_count, _ = self._parse_and_normalize_with_status(
+            rss_bytes,
+            reference_now=reference_now,
+            filter_30_days=filter_30_days,
+            fetch_underlying_cap=fetch_underlying_cap,
+            known_unchanged_guids=known_unchanged_guids,
+        )
+        return records, total_items, within_30d_count
 
 
 def scrape_sachet_alerts(
@@ -807,13 +888,23 @@ def scrape_sachet_alerts(
                 "within_30_days": 0,
             }
 
-        events, total_items, within_30d = source.parse_feed_and_normalize(
+        events, total_items, within_30d, parse_ok = source._parse_and_normalize_with_status(
             rss_bytes,
             reference_now=reference_now,
             filter_30_days=True,
             fetch_underlying_cap=True,
             known_unchanged_guids=known_unchanged_guids,
         )
+
+        if not parse_ok:
+            return {
+                "status": "error",
+                "source": "NDMA_SACHET",
+                "error": "Failed to parse SACHET feed as RSS XML or HTML",
+                "events": [],
+                "total_items": 0,
+                "within_30_days": 0,
+            }
 
         return {
             "status": "success",
