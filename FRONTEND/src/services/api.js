@@ -844,7 +844,7 @@ export const fetchDisasterNews = async (params = {}, options = {}) => {
   const baseUrl = getApiBaseUrl();
   const query = new URLSearchParams();
 
-  const timeRange = params.range || params.time_range || (params.days ? `${params.days}d` : '30d');
+  const timeRange = params.range || params.time_range || (params.days ? `${params.days}d` : '24h');
   query.append('range', timeRange);
 
   if (params.state && params.state !== 'All India' && params.state !== 'India' && params.state !== 'All') {

@@ -80,7 +80,7 @@ export const AlertsPage = ({ onNavigate }) => {
   const [locationError, setLocationError] = useState(null);
 
   // Filter & Search States
-  const [selectedTimeRange, setSelectedTimeRange] = useState('30d');
+  const [selectedTimeRange, setSelectedTimeRange] = useState('24h');
   const [selectedSeverity, setSelectedSeverity] = useState('All');
   const [selectedCategory, setSelectedCategory] = useState('All');
   const [searchQuery, setSearchQuery] = useState('');
@@ -143,7 +143,7 @@ export const AlertsPage = ({ onNavigate }) => {
       const districtParam = isCountry || area.level === 'state' ? null : area.district || null;
 
       const params = {
-        range: range || '30d',
+        range: range || '24h',
       };
       if (stateParam) params.state = stateParam;
       if (districtParam) params.district = districtParam;

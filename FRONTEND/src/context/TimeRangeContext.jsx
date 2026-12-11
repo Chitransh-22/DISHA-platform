@@ -11,9 +11,9 @@ export const TIME_RANGE_OPTIONS = [
 ];
 
 export const TimeRangeProvider = ({ children }) => {
-  // Default to '30d' so user immediately sees verified disaster landscape across India,
-  // but can smoothly toggle to 24h, 7d, 15d, 30d, or all records.
-  const [timeRange, setTimeRangeState] = useState('30d');
+  // Default to '24h' so opening the website shows the latest 24-hour incidents,
+  // while users can smoothly toggle to 24h, 7d, 15d, 30d, or all records.
+  const [timeRange, setTimeRangeState] = useState('24h');
   const [customRange, setCustomRangeState] = useState({ startDate: '', endDate: '' });
 
   const setTimeRange = useCallback((newRange) => {
